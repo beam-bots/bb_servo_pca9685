@@ -10,9 +10,8 @@ if Code.ensure_loaded?(Igniter) do
 
     Adds a `BB.Servo.PCA9685.Controller` to your robot module, with its `bus`
     and `address` taken from a parameter group named after the controller
-    (`[:config, :pca9685]` by default). The address defaults to `0x40` in the
-    robot module. The bus is written to `config/config.exs` as a startup
-    parameter for the robot.
+    (`[:config, :pca9685]` by default). The bus and address are written to
+    `config/config.exs` as startup parameters for the robot.
 
     The robot reads that configuration when your application starts it with
     `Application.get_env/3`. A robot created by `bb.install` already does this
@@ -28,6 +27,7 @@ if Code.ensure_loaded?(Igniter) do
     ```bash
     mix igniter.install bb_servo_pca9685
     mix igniter.install bb_servo_pca9685 --bus i2c-2
+    mix igniter.install bb_servo_pca9685 --name pca9685_b --address 0x41
     ```
 
     ## Options
@@ -36,12 +36,17 @@ if Code.ensure_loaded?(Igniter) do
     * `--name` - The controller name (default `pca9685`). Run the installer again
       with another name to add a second board.
     * `--bus` - The I2C bus name (default `i2c-1`).
+    * `--address` - The board's I2C address, in hexadecimal (`0x41`) or decimal
+      (`65`). A PCA9685's address jumpers select one in `0x40` to `0x7F`
+      (default `0x40`, no jumpers set).
     """
 
     use Igniter.Mix.Task
 
     alias Igniter.Project.Formatter
 
+    @addresses 0x40..0x7F
+    @default_address "0x40"
     @default_bus "i2c-1"
 
     @impl Igniter.Mix.Task
@@ -50,7 +55,8 @@ if Code.ensure_loaded?(Igniter) do
         schema: [
           robot: :string,
           name: :string,
-          bus: :string
+          bus: :string,
+          address: :string
         ],
         aliases: [r: :robot, n: :name]
       }
@@ -63,13 +69,57 @@ if Code.ensure_loaded?(Igniter) do
       name = options |> Keyword.get(:name, "pca9685") |> String.to_atom()
       bus = Keyword.get(options, :bus, @default_bus)
 
-      igniter
-      |> Formatter.import_dep(:bb_servo_pca9685)
-      |> BB.Igniter.add_controller(robot_module, name, controller_code(name))
-      |> BB.Igniter.add_param_group(robot_module, [:config, name], param_group_body())
-      |> BB.Igniter.set_robot_param_default(robot_module, [:config, name, :bus], bus)
-      |> Igniter.add_notice(topology_snippet(name))
+      case options |> Keyword.get(:address, @default_address) |> parse_address() do
+        {:ok, address} ->
+          igniter
+          |> Formatter.import_dep(:bb_servo_pca9685)
+          |> BB.Igniter.add_controller(robot_module, name, controller_code(name))
+          |> BB.Igniter.add_param_group(robot_module, [:config, name], param_group_body())
+          |> BB.Igniter.set_robot_param_default(robot_module, [:config, name, :bus], bus)
+          |> BB.Igniter.set_robot_param_default(
+            robot_module,
+            [:config, name, :address],
+            {:code, Sourceror.parse_string!(hex(address))}
+          )
+          |> Igniter.add_notice(topology_snippet(name))
+
+        {:error, message} ->
+          Igniter.add_issue(igniter, message)
+      end
     end
+
+    defp parse_address(argument) do
+      with {:ok, address} <- parse_integer(argument) do
+        if address in @addresses do
+          {:ok, address}
+        else
+          {:error,
+           "--address #{argument} is outside the PCA9685's range of " <>
+             "#{hex(@addresses.first)} to #{hex(@addresses.last)}."}
+        end
+      end
+    end
+
+    defp parse_integer(argument) do
+      {digits, base} =
+        case argument do
+          "0x" <> hex_digits -> {hex_digits, 16}
+          "0X" <> hex_digits -> {hex_digits, 16}
+          decimal_digits -> {decimal_digits, 10}
+        end
+
+      case Integer.parse(digits, base) do
+        {address, ""} when address >= 0 ->
+          {:ok, address}
+
+        _ ->
+          {:error,
+           "--address #{argument} is not an I2C address. " <>
+             "Give it in hexadecimal (0x41) or decimal (65)."}
+      end
+    end
+
+    defp hex(address), do: "0x" <> Integer.to_string(address, 16)
 
     defp controller_code(name) do
       """
