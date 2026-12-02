@@ -27,30 +27,12 @@ nothing reports on.
 
 ## Adding a Feedback Sensor
 
-Add the sensor to your joint definition:
+Add the sensor to the joint, next to its actuator. The pan joint in
+`MyRobot.Robot` from [Basic Usage](2-basic-usage.md) already has one:
 
 ```elixir
-defmodule MyRobot do
-  use BB
-
-  controllers do
-    controller :pca9685, {BB.Servo.PCA9685.Controller, bus: "i2c-1", address: 0x40}
-  end
-
-  commands do
-    command :arm do
-      handler BB.Command.Arm
-      allowed_states [:disarmed]
-    end
-
-    command :disarm do
-      handler BB.Command.Disarm
-      allowed_states [:idle]
-    end
-  end
-
   topology do
-    link :base do
+    link :base_link do
       joint :pan do
         type :revolute
 
@@ -60,13 +42,15 @@ defmodule MyRobot do
               velocity: ~u(60 degree_per_second)
 
         actuator :pan_servo, {BB.Servo.PCA9685.Actuator, channel: 0, controller: :pca9685}
-        sensor :pan_feedback, {BB.Sensor.OpenLoopPositionEstimator, actuator: :pan_servo}
 
-        link :head
+        sensor :pan_feedback,
+               {BB.Sensor.OpenLoopPositionEstimator, actuator: :pan_servo}
+
+        link :head do
+        end
       end
     end
   end
-end
 ```
 
 The sensor requires the `actuator` option to know which actuator to subscribe to.
@@ -143,7 +127,7 @@ Subscribe to the sensor's JointState messages:
 
 ```elixir
 # Subscribe to the sensor topic
-BB.subscribe(MyRobot, [:sensor, :base, :pan, :pan_feedback])
+BB.subscribe(MyRobot.Robot, [:sensor, :base_link, :pan, :pan_feedback])
 
 # In your GenServer or process
 def handle_info({:bb, _path, %BB.Message{payload: %BB.Message.Sensor.JointState{} = joint_state}}, state) do
@@ -157,9 +141,9 @@ Two things to get right here.
 
 **The topic is the component's full path through the topology** — link, then
 joint, then sensor. `[:sensor, :pan, :pan_feedback]` looks plausible but matches
-nothing, because it omits the `:base` link. Paths are hierarchical, so you can
-subscribe to any prefix to get a whole subtree: `[:sensor, :base]` catches every
-sensor below the base link, and `[:sensor]` catches all of them.
+nothing, because it omits `:base_link`. Paths are hierarchical, so you can
+subscribe to any prefix to get a whole subtree: `[:sensor, :base_link]` catches
+every sensor below the base link, and `[:sensor]` catches all of them.
 
 **Messages arrive wrapped in a three-element tuple**, `{:bb, path, %BB.Message{}}`,
 not as a bare `%BB.Message{}`. The `path` tells you which component published,
@@ -171,7 +155,7 @@ You can also ask the runtime, which keeps a live map of joint positions built
 from these same messages:
 
 ```elixir
-iex> BB.Robot.Runtime.configurations(MyRobot)
+iex> BB.Robot.Runtime.configurations(MyRobot.Robot)
 %{pan: 0.7853981633974483}
 ```
 
@@ -192,7 +176,7 @@ defmodule PositionLogger do
   end
 
   def init(robot) do
-    BB.subscribe(robot, [:sensor, :base, :pan, :pan_feedback])
+    BB.subscribe(robot, [:sensor, :base_link, :pan, :pan_feedback])
     {:ok, %{robot: robot}}
   end
 
@@ -205,17 +189,16 @@ defmodule PositionLogger do
 end
 ```
 
-Start the logger:
+With the robot running under `iex -S mix`, start the logger:
 
 ```elixir
-{:ok, _} = MyRobot.start_link()
-{:ok, _} = PositionLogger.start_link(MyRobot)
+{:ok, _} = PositionLogger.start_link(MyRobot.Robot)
 
-{:ok, command} = MyRobot.arm()
+{:ok, command} = MyRobot.Robot.arm()
 {:ok, :armed, _} = BB.Command.await(command)
 
 # Move the servo and watch the logs
-:ok = BB.Actuator.set_position(MyRobot, :pan_servo, 0.785)
+:ok = BB.Actuator.set_position(MyRobot.Robot, :pan_servo, 0.785)
 # Output:
 # [2025-01-15 10:30:00.000000Z] Pan: 9.0°
 # [2025-01-15 10:30:00.020000Z] Pan: 18.0°
@@ -253,7 +236,7 @@ defmodule ServoHelper do
 end
 
 # Usage
-:ok = ServoHelper.move_and_wait(MyRobot, [:sensor, :base, :pan, :pan_feedback], :pan_servo, 0.785)
+:ok = ServoHelper.move_and_wait(MyRobot.Robot, [:sensor, :base_link, :pan, :pan_feedback], :pan_servo, 0.785)
 IO.puts("Servo reached target!")
 ```
 
@@ -279,8 +262,8 @@ defmodule LegMonitor do
   end
 
   def init(robot) do
-    # One subscription covers every sensor below the body link
-    BB.subscribe(robot, [:sensor, :body])
+    # One subscription covers every sensor below the base link
+    BB.subscribe(robot, [:sensor, :base_link])
 
     {:ok, %{robot: robot, positions: %{}}}
   end

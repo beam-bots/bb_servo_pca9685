@@ -141,24 +141,72 @@ You should see the device at address `0x40` (default):
 70: 70 -- -- -- -- -- -- --
 ```
 
-### 3. Add Dependencies
+### 3. Install the Package
 
-Add `bb_servo_pca9685` to your `mix.exs`:
-
-```elixir
-def deps do
-  [
-    {:bb, "~> 0.20"},
-    {:bb_servo_pca9685, "~> 0.6"}
-  ]
-end
-```
-
-Then fetch dependencies:
+Install `bb_servo_pca9685` with its [Igniter](https://hexdocs.pm/igniter)
+installer. In a project that already uses BB:
 
 ```bash
-mix deps.get
+mix igniter.install bb_servo_pca9685
 ```
+
+To start a new project, install BB and `bb_servo_pca9685` together:
+
+```bash
+mix igniter.new my_robot --install bb,bb_servo_pca9685
+```
+
+The BB installer creates a robot module, `MyRobot.Robot`, and starts it from
+your application. It also asks which Nx backend to use.
+
+The `bb_servo_pca9685` installer:
+
+- adds `bb_servo_pca9685` to `deps` in `mix.exs` and fetches it
+- adds `:bb_servo_pca9685` to `import_deps` in `.formatter.exs`
+- adds a `:pca9685` controller to your robot module
+- adds a `[:config, :pca9685]` parameter group holding the controller's I2C bus
+  and address
+- writes the bus to `config/config.exs`
+- prints an example joint
+
+Your robot module now contains:
+
+```elixir
+  controllers do
+    controller :pca9685,
+               {BB.Servo.PCA9685.Controller,
+                bus: param([:config, :pca9685, :bus]),
+                address: param([:config, :pca9685, :address])}
+  end
+
+  parameters do
+    group :config do
+      group :pca9685 do
+        param :bus, type: :string, doc: "I2C bus name (e.g. \"i2c-1\")"
+
+        param :address, type: :integer, default: 0x40, doc: "I2C address of the PCA9685"
+      end
+    end
+  end
+```
+
+And `config/config.exs` contains:
+
+```elixir
+import Config
+config :my_robot, MyRobot.Robot, params: [config: [pca9685: [bus: "i2c-1"]]]
+```
+
+The bus defaults to `i2c-1`. If `ls /dev/i2c*` showed your board on a different
+bus, pass it to the installer:
+
+```bash
+mix igniter.install bb_servo_pca9685 --bus i2c-0
+```
+
+The address defaults to `0x40`, which is right for a board with no address
+jumpers set. [Basic Usage](2-basic-usage.md) shows how to change either
+setting later.
 
 ## Verify Your Setup
 
