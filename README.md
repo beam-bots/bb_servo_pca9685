@@ -24,7 +24,19 @@ connected to a PCA9685 board.
 
 ## Installation
 
-Add `bb_servo_pca9685` to your list of dependencies in `mix.exs`:
+Install with [Igniter](https://hexdocs.pm/igniter):
+
+```bash
+mix igniter.install bb_servo_pca9685
+```
+
+This adds the dependency and formatter configuration, and adds a `:pca9685`
+controller to your robot. The controller takes its I2C bus and address from a
+`[:config, :pca9685]` parameter group. The installer writes the bus to
+`config/config.exs`; pass `--bus` if your board isn't on `i2c-1`. It also prints
+an example joint.
+
+Or add `bb_servo_pca9685` to your list of dependencies in `mix.exs` by hand:
 
 ```elixir
 def deps do
@@ -37,23 +49,19 @@ end
 ## Requirements
 
 - PCA9685 PWM controller connected via I2C
-- BB framework (`~> 0.25`)
+- BB framework (`~> 0.35`)
 
 ## Usage
 
-Define a controller and joints with servo actuators in your robot DSL:
+The installer adds the `controllers` and `parameters` sections. Add joints with
+servo actuators to the topology:
 
 ```elixir
-defmodule MyRobot do
+defmodule MyRobot.Robot do
   use BB
 
-  controllers do
-    # Define the PCA9685 controller at robot level
-    controller :pca9685, {BB.Servo.PCA9685.Controller, bus: "i2c-1", address: 0x40}
-  end
-
   topology do
-    link :base do
+    link :base_link do
       joint :shoulder do
         type :revolute
 
@@ -81,14 +89,41 @@ defmodule MyRobot do
             sensor :elbow_feedback,
                    {BB.Sensor.OpenLoopPositionEstimator, actuator: :elbow_servo}
 
-            link :forearm
+            link :forearm do
+            end
           end
         end
       end
     end
   end
+
+  controllers do
+    controller :pca9685,
+               {BB.Servo.PCA9685.Controller,
+                bus: param([:config, :pca9685, :bus]),
+                address: param([:config, :pca9685, :address])}
+  end
+
+  parameters do
+    group :config do
+      group :pca9685 do
+        param :bus, type: :string, doc: "I2C bus name (e.g. \"i2c-1\")"
+
+        param :address, type: :integer, default: 0x40, doc: "I2C address of the PCA9685"
+      end
+    end
+  end
 end
 ```
+
+To change the bus or address, set them in `config/config.exs`:
+
+```elixir
+config :my_robot, MyRobot.Robot, params: [config: [pca9685: [bus: "i2c-1", address: 0x41]]]
+```
+
+Changing either parameter at runtime with `BB.Parameter.set/3` reopens the
+board, which resets its outputs until each servo is next commanded.
 
 Component names are unique across the whole robot, so each servo and estimator
 needs its own name rather than a per-joint `:servo`.
@@ -114,13 +149,13 @@ replay and multi-subscriber patterns possible, and delivered to the actuator by
 a call, so the caller learns whether the joint is actually moving:
 
 ```elixir
-case BB.Actuator.set_position(MyRobot, :shoulder_servo, 0.5) do
+case BB.Actuator.set_position(MyRobot.Robot, :shoulder_servo, 0.5) do
   :ok -> :moving
   {:error, reason} -> handle_error(reason)
 end
 
 # By full path, with a correlation ID for feedback tracking
-:ok = BB.Actuator.set_position(MyRobot, [:base, :shoulder, :shoulder_servo], 0.5,
+:ok = BB.Actuator.set_position(MyRobot.Robot, [:base_link, :shoulder, :shoulder_servo], 0.5,
         command_id: make_ref())
 ```
 
@@ -132,7 +167,7 @@ the round trip. It **always returns `:ok`**, so a refusal reaches the log and
 branch that can never run:
 
 ```elixir
-BB.Actuator.set_position(MyRobot, :shoulder_servo, 0.5, delivery: :direct)
+BB.Actuator.set_position(MyRobot.Robot, :shoulder_servo, 0.5, delivery: :direct)
 ```
 
 ## Components

@@ -43,7 +43,7 @@ Actuator (GenServer) --publishes--> BeginMotion --> OpenLoopPositionEstimator
 
 ### Key Modules
 
-- **Controller** (`lib/bb/servo/pca9685/controller.ex`) - GenServer wrapping `PCA9685.Device`. Handles I2C bus connection, PWM frequency, and optional output-enable GPIO. Multiple actuators share one controller via channels 0-15.
+- **Controller** (`lib/bb/servo/pca9685/controller.ex`) - GenServer wrapping `PCA9685.Device`. Handles I2C bus connection, PWM frequency, and optional output-enable GPIO. `handle_options/2` reopens the device when a parameter changes the bus, address, PWM frequency or OE pin. Multiple actuators share one controller via channels 0-15.
 
 - **Actuator** (`lib/bb/servo/pca9685/actuator.ex`) - GenServer that receives position commands (radians), converts to PWM pulse width based on joint limits, sends to controller, and publishes `BB.Message.Actuator.BeginMotion` messages. Accepts commands sent via:
   - `BB.Actuator.set_position/4` (published for observers, delivered by a call, returns `:ok` or `{:error, reason}`)
@@ -92,16 +92,34 @@ BB.Actuator.set_position(MyRobot, :pan_servo, 0.5, delivery: :direct)
 
 ### Integration Pattern
 
+`mix igniter.install bb_servo_pca9685` adds the controller and a parameter group
+named after it (`--name`, default `pca9685`), and writes the bus to
+`config/config.exs`. Documentation should start from that output rather than a
+controller with literal options.
+
 ```elixir
-defmodule MyRobot do
+defmodule MyRobot.Robot do
   use BB
 
   controllers do
-    controller :pca9685, {BB.Servo.PCA9685.Controller, bus: "i2c-1", address: 0x40}
+    controller :pca9685,
+               {BB.Servo.PCA9685.Controller,
+                bus: param([:config, :pca9685, :bus]),
+                address: param([:config, :pca9685, :address])}
+  end
+
+  parameters do
+    group :config do
+      group :pca9685 do
+        param :bus, type: :string, doc: "I2C bus name (e.g. \"i2c-1\")"
+
+        param :address, type: :integer, default: 0x40, doc: "I2C address of the PCA9685"
+      end
+    end
   end
 
   topology do
-    link :base do
+    link :base_link do
       joint :pan do
         type :revolute
 
