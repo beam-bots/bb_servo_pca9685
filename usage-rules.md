@@ -103,7 +103,7 @@ BB.Actuator.set_position(MyRobot.Robot, :shoulder_servo, 0.5, delivery: :direct)
 | `:bus` | required | I²C bus name, e.g. `"i2c-1"` |
 | `:address` | required | I²C address, e.g. `0x40` |
 | `:pwm_freq` | `50` | PWM frequency in Hz (50 suits most analogue servos) |
-| `:oe_pin` | none | GPIO pin for hardware output-enable |
+| `:oe_pin` | none | GPIO pin for hardware output-enable; outputs are enabled only while the robot is armed |
 
 **Actuator** (per-joint `actuator` slot):
 
@@ -125,6 +125,10 @@ BB.Actuator.set_position(MyRobot.Robot, :shoulder_servo, 0.5, delivery: :direct)
   but some digital servos hold their last position without pulses, and only
   removing servo power makes those safe. If the I2C bus can't be reached, the
   disarm fails and the robot enters `:error`.
+- **Don't expect servos on a board with `:oe_pin` to hold position before the
+  robot is armed.** OE is the hardware arm gate, so their outputs are disabled
+  from start-up until the first arm, and `:output_enable` is refused while
+  disarmed. Arm the robot.
 - **Don't turn a channel off with a zero pulse width or equal ON/OFF counts.**
   `PCA9685.Device.pulse_width/3` rejects `0`, and the datasheet says LEDn_ON
   and LEDn_OFF must never hold the same value. Send `BB.Message.Actuator.Command.Stop`,

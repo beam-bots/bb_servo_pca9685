@@ -29,6 +29,27 @@ defmodule BB.Servo.PCA9685.Controller do
   - `:pwm_freq` - PWM frequency in Hz (default: 50, suitable for servos)
   - `:oe_pin` - Optional GPIO pin for output enable control
 
+  ## The OE pin is the arm gate
+
+  With an `:oe_pin` configured, outputs are enabled (OE low) only while the
+  robot is armed. The controller disables them straight after opening the
+  device unless the robot is armed at that moment, enables them when the robot
+  is armed, and disables them when it leaves `:armed` - to `:disarming`,
+  `:disarmed` or `:error`. It follows the safety controller's transitions on the
+  `[:state_machine]` topic, and `BB.Safety.armed?/1` when it opens the device.
+  `:output_enable` is refused unless the robot is armed.
+
+  So servos on a board with an OE pin are limp until the robot is armed, even
+  though their actuators send an initial position at start-up: the pulse
+  trains run, but the outputs stay disabled. Without an `:oe_pin`, outputs are
+  live as soon as the device opens and nothing here changes.
+
+  If a parameter change moves the controller off a board it couldn't turn off,
+  and that board shares the OE pin, enabling the pin would bring the old board
+  back too. The controller keeps outputs disabled, reports a
+  `BB.Error.Hardware.PreviousBoardUnsafe` through `BB.Safety.report_error/3`,
+  and tries the old board again each time the robot is armed.
+
   ## Safety
 
   The controller registers with `BB.Safety`. Its `disarm/1` sets the chip's
@@ -61,10 +82,15 @@ defmodule BB.Servo.PCA9685.Controller do
     pin, so the direct request fails and the robot goes to `:error`, even when
     the I2C write succeeded.
 
+  - `PCA9685.Device` drives OE low as it opens, so a disarmed robot's outputs
+    are enabled for a moment before the controller disables them. Every
+    channel has just been reset by the device's initialisation at that point.
+
   When a parameter change moves the controller to another bus, address or OE
   pin, `handle_options/2` makes the hardware it is leaving safe before
   switching. That is best effort, and a failure is logged rather than blocking
-  the switch. Disarm covers the hardware the controller is driving now.
+  the switch, unless the old board shares the OE pin (see above). Disarm covers
+  the hardware the controller is driving now.
   """
   use BB.Controller,
     options_schema: [
@@ -92,12 +118,17 @@ defmodule BB.Servo.PCA9685.Controller do
 
   alias BB.Error.Hardware.NoOutputEnablePin
   alias BB.Error.Hardware.OutputDisableFailed
+  alias BB.Error.Hardware.PreviousBoardUnsafe
+  alias BB.Error.State.NotArmed
+  alias BB.Message
   alias BB.Process, as: BBProcess
   alias BB.Servo.PCA9685.Outputs
+  alias BB.StateMachine.Transition
 
   require Logger
 
   @live_call_timeout 1_000
+  @safety_states [:armed, :disarmed, :disarming, :error]
 
   @doc """
   Turn every output on the PCA9685 fully off, and drive the OE pin high if one
@@ -137,6 +168,11 @@ defmodule BB.Servo.PCA9685.Controller do
     bb = Keyword.fetch!(opts, :bb)
     device_opts = device_opts(opts)
 
+    # Subscribed before `armed?/1` is read, so no transition can fall between
+    # the two.
+    {:ok, _subscription} =
+      BB.PubSub.subscribe(bb.robot, [:state_machine], message_types: [Transition])
+
     case PCA9685.acquire(device_opts) do
       {:ok, device} ->
         state = %{
@@ -144,12 +180,13 @@ defmodule BB.Servo.PCA9685.Controller do
           device: device,
           device_opts: device_opts,
           oe_pin: opts[:oe_pin],
-          name: List.last(bb.path)
+          name: List.last(bb.path),
+          armed?: BB.Safety.armed?(bb.robot),
+          unsafe_boards: []
         }
 
         register_for_disarm(state)
-
-        {:ok, state}
+        gate_opened_device(state)
 
       {:error, reason} ->
         {:stop, reason}
@@ -169,8 +206,9 @@ defmodule BB.Servo.PCA9685.Controller do
   because the board stays the same.
 
   Opening the device initialises the chip, so every channel stops pulsing until
-  its actuator is next commanded. If the new device can't be opened the
-  controller stops.
+  its actuator is next commanded. With an OE pin, the new board's outputs are
+  enabled only if the robot is armed and no board left behind on the same pin
+  is still live. If the new device can't be opened the controller stops.
   """
   @impl BB.Controller
   def handle_options(new_opts, %{device_opts: device_opts} = state) do
@@ -181,15 +219,23 @@ defmodule BB.Servo.PCA9685.Controller do
   end
 
   defp reopen_device(device_opts, oe_pin, state) do
-    if leaves_hardware?(state.device_opts, device_opts), do: make_old_hardware_safe(state)
+    unsafe_boards = leave_hardware(state, device_opts, oe_pin)
 
     PCA9685.release(state.device)
 
     case PCA9685.acquire(device_opts) do
       {:ok, device} ->
-        state = %{state | device: device, device_opts: device_opts, oe_pin: oe_pin}
+        state = %{
+          state
+          | device: device,
+            device_opts: device_opts,
+            oe_pin: oe_pin,
+            armed?: BB.Safety.armed?(state.bb.robot),
+            unsafe_boards: unsafe_boards
+        }
+
         register_for_disarm(state)
-        {:ok, state}
+        gate_opened_device(state)
 
       {:error, reason} ->
         {:stop, reason}
@@ -216,6 +262,15 @@ defmodule BB.Servo.PCA9685.Controller do
 
   def handle_call(:output_enable, _from, %{oe_pin: nil, name: name} = state) do
     {:reply, {:error, %NoOutputEnablePin{controller: name}}, state}
+  end
+
+  def handle_call(:output_enable, _from, %{armed?: false} = state) do
+    error = %NotArmed{robot: state.bb.robot, actuator: state.name, command: :output_enable}
+    {:reply, {:error, error}, state}
+  end
+
+  def handle_call(:output_enable, _from, %{unsafe_boards: [board | _]} = state) do
+    {:reply, {:error, previous_board_unsafe(state, board)}, state}
   end
 
   def handle_call(:output_enable, _from, state) do
@@ -252,6 +307,23 @@ defmodule BB.Servo.PCA9685.Controller do
   def handle_call(:i2c_device, _from, state) do
     {:reply, {:ok, Keyword.take(state.device_opts, [:bus, :address])}, state}
   end
+
+  @doc """
+  Enable outputs when the robot is armed, and disable them when it leaves
+  `:armed`.
+
+  The `[:state_machine]` topic also carries the runtime's operational
+  transitions, so only the safety controller's states are acted on.
+  """
+  @impl BB.Controller
+  def handle_info({:bb, [:state_machine], %Message{payload: %Transition{to: to}}}, state)
+      when to in @safety_states do
+    state = retry_unsafe_boards(%{state | armed?: to == :armed})
+    report_failure(gate_outputs(state), state)
+    {:noreply, state}
+  end
+
+  def handle_info(_message, state), do: {:noreply, state}
 
   @impl BB.Controller
   def terminate(_reason, state) do
@@ -308,15 +380,111 @@ defmodule BB.Servo.PCA9685.Controller do
     Keyword.take(old_device_opts, hardware_keys) != Keyword.take(new_device_opts, hardware_keys)
   end
 
+  # Returns the boards left behind that still can't be trusted to be off and
+  # share the OE pin the controller is moving to. Enabling that pin would
+  # enable them too.
+  defp leave_hardware(state, new_device_opts, new_oe_pin) do
+    new_board = Map.new(Keyword.take(new_device_opts, [:bus, :address]))
+
+    carried =
+      if new_oe_pin == state.oe_pin,
+        do: Enum.reject(state.unsafe_boards, &(Map.take(&1, [:bus, :address]) == new_board)),
+        else: []
+
+    if leaves_hardware?(state.device_opts, new_device_opts),
+      do: carried ++ make_old_hardware_safe(state, new_oe_pin),
+      else: carried
+  end
+
   # Runs while the old device is still open, so its OE pin is driven high
   # through the device that holds it. Releasing the device afterwards drives it
   # high again and frees the line.
-  defp make_old_hardware_safe(state) do
-    [
-      Outputs.turn_off_all(state.device_opts[:bus], state.device_opts[:address]),
-      disable_through_device(state)
-    ]
-    |> Enum.each(&warn_if_unsafe(&1, state))
+  defp make_old_hardware_safe(state, new_oe_pin) do
+    all_off = Outputs.turn_off_all(state.device_opts[:bus], state.device_opts[:address])
+    Enum.each([all_off, disable_through_device(state)], &warn_if_unsafe(&1, state))
+
+    case all_off do
+      {:error, reason} when not is_nil(new_oe_pin) and new_oe_pin == state.oe_pin ->
+        board = %{
+          bus: state.device_opts[:bus],
+          address: state.device_opts[:address],
+          reason: reason
+        }
+
+        report(state, previous_board_unsafe(state, board))
+        [board]
+
+      _off_or_not_sharing_the_pin ->
+        []
+    end
+  end
+
+  # Each arm is another chance to turn the boards left behind off, and to let
+  # the outputs come on once they are.
+  defp retry_unsafe_boards(%{armed?: true, unsafe_boards: [_ | _]} = state) do
+    still_unsafe =
+      Enum.flat_map(state.unsafe_boards, fn board ->
+        case Outputs.turn_off_all(board.bus, board.address) do
+          :ok ->
+            []
+
+          {:error, reason} ->
+            board = %{board | reason: reason}
+            report(state, previous_board_unsafe(state, board))
+            [board]
+        end
+      end)
+
+    %{state | unsafe_boards: still_unsafe}
+  end
+
+  defp retry_unsafe_boards(state), do: state
+
+  # `PCA9685.Device` drives OE low as it opens the chip, so a disarmed robot's
+  # outputs are disabled straight after. A device that can't do that stops the
+  # controller rather than leave them enabled.
+  defp gate_opened_device(state) do
+    case gate_outputs(state) do
+      {:error, %OutputDisableFailed{} = error} -> {:stop, error}
+      _enabled -> {:ok, state}
+    end
+  end
+
+  # OE is active low and is the hardware arm gate: outputs are enabled only
+  # while the robot is armed and no board left behind on the same pin is live.
+  defp gate_outputs(%{oe_pin: nil}), do: :ok
+
+  defp gate_outputs(%{armed?: true, unsafe_boards: []} = state) do
+    case PCA9685.Device.output_enable(state.device) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning(
+          "PCA9685 controller #{inspect(state.name)} could not enable its outputs: " <>
+            inspect(reason)
+        )
+    end
+  end
+
+  defp gate_outputs(state), do: disable_through_device(state)
+
+  defp report_failure({:error, error}, state), do: report(state, error)
+  defp report_failure(_ok, _state), do: :ok
+
+  defp report(state, error) do
+    Logger.error(Exception.message(error))
+    BB.Safety.report_error(state.bb.robot, state.bb.path, error)
+  end
+
+  defp previous_board_unsafe(state, board) do
+    %PreviousBoardUnsafe{
+      controller: state.name,
+      bus: board.bus,
+      address: board.address,
+      oe_pin: state.oe_pin,
+      reason: board.reason
+    }
   end
 
   defp warn_if_unsafe(:ok, _state), do: :ok

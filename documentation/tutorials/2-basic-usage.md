@@ -558,13 +558,18 @@ controller:
                 oe_pin: 25}
 ```
 
-Control outputs via the controller:
+With an OE pin wired, it becomes the hardware arm gate: the outputs are
+enabled only while the robot is armed. The controller turns them on when you
+arm and off when you disarm, so the servos stay limp from start-up until the
+first arm, even though each actuator sends its initial position.
+
+While the robot is armed you can also control the outputs by hand:
 
 ```elixir
 # Disable all servo outputs (servos go limp)
 BB.Process.call(MyRobot.Robot, :pca9685, :output_disable)
 
-# Re-enable outputs
+# Re-enable outputs - refused with BB.Error.State.NotArmed unless the robot is armed
 BB.Process.call(MyRobot.Robot, :pca9685, :output_enable)
 ```
 

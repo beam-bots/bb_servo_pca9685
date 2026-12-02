@@ -10,17 +10,26 @@ defmodule BB.Servo.PCA9685.ControllerTest do
 
   setup :verify_on_exit!
 
-  # `init/1` registers with `BB.Safety`, which needs the robot's safety
-  # controller running - and there is no robot here.
+  # `init/1` registers with `BB.Safety` and subscribes to the robot's state
+  # machine, both of which need a running robot - and there is none here. It
+  # starts disarmed, as a robot does.
   setup do
     stub(BB.Safety, :register, fn _module, _opts -> :ok end)
+    stub(BB.Safety, :armed?, fn TestRobot -> false end)
+    stub(BB.PubSub, :subscribe, fn TestRobot, [:state_machine], _opts -> {:ok, self()} end)
+    stub(PCA9685.Device, :output_enable, fn _device -> :ok end)
+    stub(PCA9685.Device, :output_disable, fn _device -> :ok end)
     :ok
   end
 
   alias BB.Error.Hardware.BusError
   alias BB.Error.Hardware.NoOutputEnablePin
   alias BB.Error.Hardware.OutputDisableFailed
+  alias BB.Error.Hardware.PreviousBoardUnsafe
+  alias BB.Error.State.NotArmed
+  alias BB.Message
   alias BB.Servo.PCA9685.Controller
+  alias BB.StateMachine.Transition
 
   defmodule ReplyStub do
     @moduledoc false
@@ -64,6 +73,9 @@ defmodule BB.Servo.PCA9685.ControllerTest do
       address: 0x40
     ]
   end
+
+  defp transition(from, to),
+    do: {:bb, [:state_machine], Message.new!(Transition, :state_machine, from: from, to: to)}
 
   defp stub_pca9685_success do
     stub(PCA9685, :acquire, fn _opts -> {:ok, self()} end)
@@ -209,22 +221,23 @@ defmodule BB.Servo.PCA9685.ControllerTest do
                Controller.handle_call(:output_enable, self(), state)
     end
 
-    test "delegates to PCA9685.Device when oe_pin configured" do
+    test "delegates to PCA9685.Device when oe_pin configured and the robot is armed" do
       test_pid = self()
 
       stub(PCA9685, :acquire, fn _opts -> {:ok, self()} end)
+      stub(BB.Safety, :armed?, fn TestRobot -> true end)
+
+      opts = Keyword.put(default_opts(), :oe_pin, 25)
+      {:ok, state} = Controller.init(opts)
 
       expect(PCA9685.Device, :output_enable, fn _pid ->
         send(test_pid, :output_enable_called)
         :ok
       end)
 
-      opts = Keyword.put(default_opts(), :oe_pin, 25)
-      {:ok, state} = Controller.init(opts)
-
       Controller.handle_call(:output_enable, self(), state)
 
-      assert_receive :output_enable_called
+      assert_received :output_enable_called
     end
   end
 
@@ -413,6 +426,190 @@ defmodule BB.Servo.PCA9685.ControllerTest do
       new_opts = Keyword.put(default_opts(), :address, 0x41)
 
       assert {:stop, :device_not_found} = Controller.handle_options(new_opts, state)
+    end
+  end
+
+  describe "output enable gate" do
+    setup do
+      stub(PCA9685, :acquire, fn _opts -> {:ok, self()} end)
+      stub(PCA9685, :release, fn _device -> :ok end)
+      stub(Circuits.I2C, :open, fn _bus -> {:ok, :bus} end)
+      stub(Circuits.I2C, :write, fn :bus, _address, _data -> :ok end)
+      stub(Circuits.I2C, :close, fn :bus -> :ok end)
+      :ok
+    end
+
+    defp oe_opts, do: Keyword.put(default_opts(), :oe_pin, 17)
+
+    defp armed_state do
+      stub(BB.Safety, :armed?, fn TestRobot -> true end)
+      {:ok, state} = Controller.init(oe_opts())
+      state
+    end
+
+    test "disables outputs after opening while the robot is disarmed" do
+      device = self()
+      expect(PCA9685.Device, :output_disable, fn ^device -> :ok end)
+      reject(PCA9685.Device, :output_enable, 1)
+
+      assert {:ok, _state} = Controller.init(oe_opts())
+    end
+
+    test "stops when it can't disable outputs after opening while disarmed" do
+      expect(PCA9685.Device, :output_disable, fn _device -> {:error, :gpio_fault} end)
+
+      assert {:stop, %OutputDisableFailed{pin: 17, reason: :gpio_fault}} =
+               Controller.init(oe_opts())
+    end
+
+    test "enables outputs after opening while the robot is armed" do
+      stub(BB.Safety, :armed?, fn TestRobot -> true end)
+      device = self()
+      expect(PCA9685.Device, :output_enable, fn ^device -> :ok end)
+      reject(PCA9685.Device, :output_disable, 1)
+
+      assert {:ok, _state} = Controller.init(oe_opts())
+    end
+
+    test "subscribes to the robot's state machine before reading whether it is armed" do
+      test_pid = self()
+
+      expect(BB.PubSub, :subscribe, fn TestRobot, [:state_machine], opts ->
+        send(test_pid, {:step, {:subscribed, opts[:message_types]}})
+        {:ok, test_pid}
+      end)
+
+      expect(BB.Safety, :armed?, fn TestRobot ->
+        send(test_pid, {:step, :read_armed})
+        false
+      end)
+
+      {:ok, _state} = Controller.init(oe_opts())
+
+      assert steps_received() == [{:subscribed, [Transition]}, :read_armed]
+    end
+
+    test "enables outputs when the robot is armed" do
+      {:ok, state} = Controller.init(oe_opts())
+      device = state.device
+      expect(PCA9685.Device, :output_enable, fn ^device -> :ok end)
+
+      assert {:noreply, _state} = Controller.handle_info(transition(:disarmed, :armed), state)
+    end
+
+    for to <- [:disarming, :disarmed, :error] do
+      test "disables outputs when the robot moves to #{inspect(to)}" do
+        state = armed_state()
+        device = state.device
+        expect(PCA9685.Device, :output_disable, fn ^device -> :ok end)
+        reject(PCA9685.Device, :output_enable, 1)
+
+        assert {:noreply, _state} =
+                 Controller.handle_info(transition(:armed, unquote(to)), state)
+      end
+    end
+
+    test "ignores the runtime's operational transitions" do
+      state = armed_state()
+      reject(PCA9685.Device, :output_enable, 1)
+      reject(PCA9685.Device, :output_disable, 1)
+
+      assert {:noreply, ^state} = Controller.handle_info(transition(:idle, :executing), state)
+    end
+
+    test "reports outputs it can't disable when the robot leaves :armed" do
+      state = armed_state()
+      expect(PCA9685.Device, :output_disable, fn _device -> {:error, :gpio_fault} end)
+
+      expect(BB.Safety, :report_error, fn TestRobot,
+                                          [@controller_name],
+                                          %OutputDisableFailed{pin: 17} ->
+        :ok
+      end)
+
+      with_log(fn -> Controller.handle_info(transition(:armed, :disarming), state) end)
+    end
+
+    test "enables outputs after a reopen while armed" do
+      state = armed_state()
+      new_device = spawn(fn -> :ok end)
+      expect(PCA9685, :acquire, fn _opts -> {:ok, new_device} end)
+      expect(PCA9685.Device, :output_enable, fn ^new_device -> :ok end)
+
+      new_opts = Keyword.put(oe_opts(), :address, 0x41)
+
+      assert {:ok, _state} = Controller.handle_options(new_opts, state)
+    end
+
+    test "keeps outputs disabled after a switch that left an unsafe board on the same OE pin" do
+      state = armed_state()
+      new_device = spawn(fn -> :ok end)
+      expect(PCA9685, :acquire, fn _opts -> {:ok, new_device} end)
+      expect(Circuits.I2C, :open, fn "i2c-1" -> {:error, :enoent} end)
+      reject(PCA9685.Device, :output_enable, 1)
+      test_pid = self()
+
+      # Once for the old board on its way out, once for the new one.
+      expect(PCA9685.Device, :output_disable, 2, fn device ->
+        send(test_pid, {:disabled, device})
+        :ok
+      end)
+
+      expect(BB.Safety, :report_error, fn TestRobot,
+                                          [@controller_name],
+                                          %PreviousBoardUnsafe{
+                                            bus: "i2c-1",
+                                            address: 0x40,
+                                            oe_pin: 17
+                                          } ->
+        :ok
+      end)
+
+      new_opts = Keyword.put(oe_opts(), :address, 0x41)
+
+      {result, log} = with_log(fn -> Controller.handle_options(new_opts, state) end)
+
+      assert {:ok, _state} = result
+      assert_received {:disabled, ^new_device}
+      assert log =~ "0x40"
+    end
+
+    test "enables a switch's new board on the next arm once the old board can be turned off" do
+      state = armed_state()
+      new_device = spawn(fn -> :ok end)
+      stub(PCA9685, :acquire, fn _opts -> {:ok, new_device} end)
+      stub(BB.Safety, :report_error, fn _robot, _path, _error -> :ok end)
+      expect(Circuits.I2C, :open, fn "i2c-1" -> {:error, :enoent} end)
+
+      {{:ok, state}, _log} =
+        with_log(fn ->
+          Controller.handle_options(Keyword.put(oe_opts(), :address, 0x41), state)
+        end)
+
+      {:noreply, state} = Controller.handle_info(transition(:armed, :disarming), state)
+
+      expect(Circuits.I2C, :write, fn :bus, 0x40, <<0xFD, 0x10>> -> :ok end)
+      expect(PCA9685.Device, :output_enable, fn ^new_device -> :ok end)
+
+      assert {:noreply, _state} = Controller.handle_info(transition(:disarmed, :armed), state)
+    end
+
+    test "refuses a manual output enable while the robot is disarmed" do
+      {:ok, state} = Controller.init(oe_opts())
+      reject(PCA9685.Device, :output_enable, 1)
+
+      assert {:reply, {:error, %NotArmed{robot: TestRobot}}, _state} =
+               Controller.handle_call(:output_enable, self(), state)
+    end
+
+    test "without an OE pin, never touches the output enable" do
+      stub(BB.Safety, :armed?, fn TestRobot -> true end)
+      reject(PCA9685.Device, :output_enable, 1)
+      reject(PCA9685.Device, :output_disable, 1)
+
+      {:ok, state} = Controller.init(default_opts())
+      {:noreply, state} = Controller.handle_info(transition(:disarmed, :armed), state)
+      {:noreply, _state} = Controller.handle_info(transition(:armed, :disarming), state)
     end
   end
 
