@@ -11,6 +11,19 @@ See [Conventional Commits](Https://conventionalcommits.org) for commit guideline
 
 <!-- changelog -->
 
+## [v0.11.0](https://github.com/beam-bots/bb_servo_pca9685/compare/v0.10.0...v0.11.0) (2026-12-02)
+
+
+
+
+### Improvements:
+
+* reopen the PCA9685 when its bus or address parameter changes by James Harton
+
+### Bug Fixes:
+
+* make the installer's output compile, and give each board its own parameter group by James Harton
+
 ## [v0.10.0](https://github.com/beam-bots/bb_servo_pca9685/compare/v0.9.0...v0.10.0) (2026-08-22)
 ### Breaking Changes:
 
