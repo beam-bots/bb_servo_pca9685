@@ -202,6 +202,68 @@ defmodule BB.Servo.PCA9685.ControllerTest do
     end
   end
 
+  describe "handle_options/2" do
+    setup do
+      stub_pca9685_success()
+      {:ok, state} = Controller.init(default_opts())
+      {:ok, state: state}
+    end
+
+    test "keeps the device when the device options are unchanged", %{state: state} do
+      reject(PCA9685, :release, 1)
+      reject(PCA9685, :acquire, 1)
+
+      assert {:ok, ^state} = Controller.handle_options(default_opts(), state)
+    end
+
+    test "reopens the device at a new address", %{state: state} do
+      test_pid = self()
+      new_device = spawn(fn -> :ok end)
+
+      expect(PCA9685, :release, fn pid ->
+        send(test_pid, {:release, pid})
+        :ok
+      end)
+
+      expect(PCA9685, :acquire, fn opts ->
+        send(test_pid, {:acquire_opts, opts})
+        {:ok, new_device}
+      end)
+
+      new_opts = Keyword.put(default_opts(), :address, 0x41)
+
+      assert {:ok, new_state} = Controller.handle_options(new_opts, state)
+      assert_received {:release, released}
+      assert released == state.device
+      assert_received {:acquire_opts, acquire_opts}
+      assert acquire_opts[:address] == 0x41
+      assert new_state.device == new_device
+    end
+
+    test "reopens the device on a new bus", %{state: state} do
+      test_pid = self()
+
+      expect(PCA9685, :acquire, fn opts ->
+        send(test_pid, {:acquire_opts, opts})
+        {:ok, self()}
+      end)
+
+      new_opts = Keyword.put(default_opts(), :bus, "i2c-2")
+
+      assert {:ok, _state} = Controller.handle_options(new_opts, state)
+      assert_received {:acquire_opts, acquire_opts}
+      assert acquire_opts[:bus] == "i2c-2"
+    end
+
+    test "stops when the new device can't be opened", %{state: state} do
+      stub(PCA9685, :acquire, fn _opts -> {:error, :device_not_found} end)
+
+      new_opts = Keyword.put(default_opts(), :address, 0x41)
+
+      assert {:stop, :device_not_found} = Controller.handle_options(new_opts, state)
+    end
+  end
+
   describe "terminate/2" do
     test "releases the PCA9685 device" do
       test_pid = self()
@@ -217,6 +279,20 @@ defmodule BB.Servo.PCA9685.ControllerTest do
       Controller.terminate(:normal, state)
 
       assert_receive {:release, _pid}
+    end
+
+    test "skips a device that has already been released" do
+      released_device = spawn(fn -> :ok end)
+      ref = Process.monitor(released_device)
+      assert_receive {:DOWN, ^ref, :process, _pid, _reason}
+
+      stub(PCA9685, :acquire, fn _opts -> {:ok, released_device} end)
+      stub(BB.Safety, :register, fn _module, _opts -> :ok end)
+      reject(PCA9685, :release, 1)
+
+      {:ok, state} = Controller.init(default_opts())
+
+      assert :ok = Controller.terminate(:normal, state)
     end
   end
 
