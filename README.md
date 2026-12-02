@@ -328,9 +328,9 @@ limits are listed under *Safety* in `BB.Servo.PCA9685.Controller`.
 ### The OE pin as the arm gate
 
 With an `oe_pin` wired, outputs are enabled only while the robot is armed. The
-controller disables them as soon as it opens the board unless the robot is
-already armed, enables them when it is armed, and disables them again when it
-leaves `:armed`. Servos on that board stay limp from start-up until the first
+controller opens the board with them disabled unless the robot is already
+armed, enables them when it is armed, and disables them again when it leaves
+`:armed`. Servos on that board stay limp from start-up until the first
 arm. Without an `oe_pin`, outputs are live as soon as the board is opened, as
 before.
 

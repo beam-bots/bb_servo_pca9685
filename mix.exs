@@ -85,7 +85,7 @@ defmodule BB.Servo.PCA9685.MixProject do
       {:bb, bb_dep("~> 0.35")},
       {:circuits_gpio, "~> 2.0"},
       {:circuits_i2c, "~> 2.0"},
-      {:pca9685, "~> 1.1"},
+      {:pca9685, "~> 1.2"},
 
       # dev/test
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},

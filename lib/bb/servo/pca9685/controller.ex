@@ -32,10 +32,10 @@ defmodule BB.Servo.PCA9685.Controller do
   ## The OE pin is the arm gate
 
   With an `:oe_pin` configured, outputs are enabled (OE low) only while the
-  robot is armed. The controller disables them straight after opening the
-  device unless the robot is armed at that moment, enables them when the robot
-  is armed, and disables them when it leaves `:armed` - to `:disarming`,
-  `:disarmed` or `:error`. It follows the safety controller's transitions on the
+  robot is armed. The controller opens the device with outputs disabled unless
+  the robot is armed at that moment, enables them when the robot is armed, and
+  disables them when it leaves `:armed` - to `:disarming`, `:disarmed` or
+  `:error`. It follows the safety controller's transitions on the
   `[:state_machine]` topic, and `BB.Safety.armed?/1` when it opens the device.
   `:output_enable` is refused unless the robot is armed.
 
@@ -81,9 +81,6 @@ defmodule BB.Servo.PCA9685.Controller do
   - While the controller is alive but stuck, its device still holds the OE
     pin, so the direct request fails and the robot goes to `:error`, even when
     the I2C write succeeded.
-  - `PCA9685.Device` drives OE low as it opens, so a disarmed robot's outputs
-    are enabled for a moment before the controller disables them. Every
-    channel has just been reset by the device's initialisation at that point.
 
   When a parameter change moves the controller to another bus, address or OE
   pin, `handle_options/2` makes the hardware it is leaving safe before
@@ -189,24 +186,17 @@ defmodule BB.Servo.PCA9685.Controller do
     {:ok, _subscription} =
       BB.PubSub.subscribe(bb.robot, [:state_machine], message_types: [Transition])
 
-    case PCA9685.acquire(device_opts) do
-      {:ok, device} ->
-        state = %{
-          bb: bb,
-          device: device,
-          device_opts: device_opts,
-          oe_pin: opts[:oe_pin],
-          name: List.last(bb.path),
-          armed?: BB.Safety.armed?(bb.robot),
-          unsafe_boards: []
-        }
+    state = %{
+      bb: bb,
+      device: nil,
+      device_opts: device_opts,
+      oe_pin: opts[:oe_pin],
+      name: List.last(bb.path),
+      armed?: BB.Safety.armed?(bb.robot),
+      unsafe_boards: []
+    }
 
-        register_for_disarm(state)
-        gate_opened_device(state)
-
-      {:error, reason} ->
-        {:stop, reason}
-    end
+    open_device(state)
   end
 
   @doc """
@@ -239,24 +229,33 @@ defmodule BB.Servo.PCA9685.Controller do
 
     PCA9685.release(state.device)
 
-    case PCA9685.acquire(device_opts) do
-      {:ok, device} ->
-        state = %{
-          state
-          | device: device,
-            device_opts: device_opts,
-            oe_pin: oe_pin,
-            armed?: BB.Safety.armed?(state.bb.robot),
-            unsafe_boards: unsafe_boards
-        }
+    open_device(%{
+      state
+      | device_opts: device_opts,
+        oe_pin: oe_pin,
+        armed?: BB.Safety.armed?(state.bb.robot),
+        unsafe_boards: unsafe_boards
+    })
+  end
 
+  defp open_device(state) do
+    case PCA9685.acquire(acquire_opts(state)) do
+      {:ok, device} ->
+        state = %{state | device: device}
         register_for_disarm(state)
-        gate_opened_device(state)
+        {:ok, state}
 
       {:error, reason} ->
         {:stop, reason}
     end
   end
+
+  # The device opens with OE already at the gate's level, so a disarmed robot's
+  # outputs are never enabled, not even while the chip is being opened.
+  defp acquire_opts(%{oe_pin: nil} = state), do: state.device_opts
+
+  defp acquire_opts(state),
+    do: Keyword.put(state.device_opts, :output_enabled, outputs_allowed?(state))
 
   defp device_opts(opts) do
     [
@@ -456,21 +455,18 @@ defmodule BB.Servo.PCA9685.Controller do
 
   defp retry_unsafe_boards(state), do: state
 
-  # `PCA9685.Device` drives OE low as it opens the chip, so a disarmed robot's
-  # outputs are disabled straight after. A device that can't do that stops the
-  # controller rather than leave them enabled.
-  defp gate_opened_device(state) do
-    case gate_outputs(state) do
-      {:error, %OutputDisableFailed{} = error} -> {:stop, error}
-      _enabled -> {:ok, state}
-    end
-  end
-
   # OE is active low and is the hardware arm gate: outputs are enabled only
   # while the robot is armed and no board left behind on the same pin is live.
+  defp outputs_allowed?(%{armed?: true, unsafe_boards: []}), do: true
+  defp outputs_allowed?(_state), do: false
+
   defp gate_outputs(%{oe_pin: nil}), do: :ok
 
-  defp gate_outputs(%{armed?: true, unsafe_boards: []} = state) do
+  defp gate_outputs(state) do
+    if outputs_allowed?(state), do: enable_outputs(state), else: disable_through_device(state)
+  end
+
+  defp enable_outputs(state) do
     case PCA9685.Device.output_enable(state.device) do
       :ok ->
         :ok
@@ -482,8 +478,6 @@ defmodule BB.Servo.PCA9685.Controller do
         )
     end
   end
-
-  defp gate_outputs(state), do: disable_through_device(state)
 
   defp report_failure({:error, error}, state), do: report(state, error)
   defp report_failure(_ok, _state), do: :ok

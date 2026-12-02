@@ -83,18 +83,18 @@ The controller and every actuator register with `BB.Safety`, and each
 - **The OE pin is the arm gate.** With an `oe_pin`, the controller subscribes to
   `[:state_machine]` in `init/1` (before it reads `BB.Safety.armed?/1`, so no
   transition is missed), and enables outputs only while the robot is armed. It
-  disables them straight after opening the device unless armed, enables them on
-  a transition to `:armed`, and disables them on `:disarming`, `:disarmed` and
-  `:error`. The runtime's operational transitions (`:idle`, `:executing`)
-  share the topic and are ignored. `:output_enable` is refused unless armed.
+  opens the device with `output_enabled: false` unless the robot is armed and
+  `unsafe_boards` is empty, so OE is never driven low on open, enables outputs
+  on a transition to `:armed`, and disables them on `:disarming`, `:disarmed`
+  and `:error`. Without an `oe_pin` the option isn't passed: `false` needs a
+  pin. The runtime's operational transitions (`:idle`, `:executing`) share the
+  topic and are ignored. `:output_enable` is refused unless armed.
   Use only the public `BB.Safety` API here: `bb`'s safety controller is being
   reworked underneath it.
 - A board left behind by a switch that couldn't be turned off and shares the
   new OE pin is kept in `unsafe_boards`. Outputs stay disabled while that list is
   non-empty, a `BB.Error.Hardware.PreviousBoardUnsafe` goes to
   `BB.Safety.report_error/3`, and every arm retries the old board.
-- `PCA9685.Device` drives OE low as it opens, so the controller disables it
-  straight after when the robot isn't armed.
 - `:ok` means the chip acknowledged the write, and OE went high if configured.
   Anything else is a `BB.Error.Hardware.BusError` or
   `BB.Error.Hardware.OutputDisableFailed`, and the robot latches `:error`.

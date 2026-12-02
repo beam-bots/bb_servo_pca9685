@@ -447,28 +447,50 @@ defmodule BB.Servo.PCA9685.ControllerTest do
       state
     end
 
-    test "disables outputs after opening while the robot is disarmed" do
-      device = self()
-      expect(PCA9685.Device, :output_disable, fn ^device -> :ok end)
+    defp expect_acquire_opts do
+      test_pid = self()
+
+      expect(PCA9685, :acquire, fn opts ->
+        send(test_pid, {:acquire_opts, opts})
+        {:ok, spawn(fn -> :ok end)}
+      end)
+    end
+
+    test "opens the device with outputs disabled while the robot is disarmed" do
+      expect_acquire_opts()
       reject(PCA9685.Device, :output_enable, 1)
 
       assert {:ok, _state} = Controller.init(oe_opts())
+      assert_received {:acquire_opts, opts}
+      assert opts[:output_enabled] == false
     end
 
-    test "stops when it can't disable outputs after opening while disarmed" do
-      expect(PCA9685.Device, :output_disable, fn _device -> {:error, :gpio_fault} end)
-
-      assert {:stop, %OutputDisableFailed{pin: 17, reason: :gpio_fault}} =
-               Controller.init(oe_opts())
-    end
-
-    test "enables outputs after opening while the robot is armed" do
+    test "opens the device with outputs enabled while the robot is armed" do
       stub(BB.Safety, :armed?, fn TestRobot -> true end)
-      device = self()
-      expect(PCA9685.Device, :output_enable, fn ^device -> :ok end)
-      reject(PCA9685.Device, :output_disable, 1)
+      expect_acquire_opts()
 
       assert {:ok, _state} = Controller.init(oe_opts())
+      assert_received {:acquire_opts, opts}
+      assert opts[:output_enabled] == true
+    end
+
+    test "without an OE pin, opens the device without choosing whether outputs are enabled" do
+      expect_acquire_opts()
+
+      assert {:ok, _state} = Controller.init(default_opts())
+      assert_received {:acquire_opts, opts}
+      refute Keyword.has_key?(opts, :output_enabled)
+    end
+
+    test "reopens the device with outputs disabled while the robot is disarmed" do
+      {:ok, state} = Controller.init(oe_opts())
+      expect_acquire_opts()
+
+      assert {:ok, _state} =
+               Controller.handle_options(Keyword.put(oe_opts(), :address, 0x41), state)
+
+      assert_received {:acquire_opts, opts}
+      assert opts[:output_enabled] == false
     end
 
     test "subscribes to the robot's state machine before reading whether it is armed" do
@@ -530,30 +552,24 @@ defmodule BB.Servo.PCA9685.ControllerTest do
       with_log(fn -> Controller.handle_info(transition(:armed, :disarming), state) end)
     end
 
-    test "enables outputs after a reopen while armed" do
+    test "reopens the device with outputs enabled while armed" do
       state = armed_state()
-      new_device = spawn(fn -> :ok end)
-      expect(PCA9685, :acquire, fn _opts -> {:ok, new_device} end)
-      expect(PCA9685.Device, :output_enable, fn ^new_device -> :ok end)
+      expect_acquire_opts()
 
       new_opts = Keyword.put(oe_opts(), :address, 0x41)
 
       assert {:ok, _state} = Controller.handle_options(new_opts, state)
+      assert_received {:acquire_opts, opts}
+      assert opts[:output_enabled] == true
     end
 
-    test "keeps outputs disabled after a switch that left an unsafe board on the same OE pin" do
+    test "opens the new board disabled after a switch that left an unsafe board on the same OE pin" do
       state = armed_state()
-      new_device = spawn(fn -> :ok end)
-      expect(PCA9685, :acquire, fn _opts -> {:ok, new_device} end)
+      old_device = state.device
+      expect_acquire_opts()
       expect(Circuits.I2C, :open, fn "i2c-1" -> {:error, :enoent} end)
       reject(PCA9685.Device, :output_enable, 1)
-      test_pid = self()
-
-      # Once for the old board on its way out, once for the new one.
-      expect(PCA9685.Device, :output_disable, 2, fn device ->
-        send(test_pid, {:disabled, device})
-        :ok
-      end)
+      expect(PCA9685.Device, :output_disable, fn ^old_device -> :ok end)
 
       expect(BB.Safety, :report_error, fn TestRobot,
                                           [@controller_name],
@@ -570,7 +586,8 @@ defmodule BB.Servo.PCA9685.ControllerTest do
       {result, log} = with_log(fn -> Controller.handle_options(new_opts, state) end)
 
       assert {:ok, _state} = result
-      assert_received {:disabled, ^new_device}
+      assert_received {:acquire_opts, opts}
+      assert opts[:output_enabled] == false
       assert log =~ "0x40"
     end
 
