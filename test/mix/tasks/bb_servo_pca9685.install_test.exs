@@ -4,6 +4,7 @@
 
 defmodule Mix.Tasks.BbServoPca9685.InstallTest do
   use ExUnit.Case
+  import ExUnit.CaptureIO
   import Igniter.Test
 
   @moduletag :igniter
@@ -31,6 +32,19 @@ defmodule Mix.Tasks.BbServoPca9685.InstallTest do
       |> Igniter.compose_task("bb_servo_pca9685.install", ["--name", "pwm"])
       |> assert_has_patch("lib/test/robot.ex", """
       + |    controller :pwm,
+      """)
+    end
+
+    test "gives a second board its own param group" do
+      project_with_robot()
+      |> Igniter.compose_task("bb_servo_pca9685.install")
+      |> apply_igniter!()
+      |> Igniter.compose_task("bb_servo_pca9685.install", ["--name", "pca9685_b"])
+      |> assert_has_patch("lib/test/robot.ex", """
+      + |    controller :pca9685_b,
+      + |               {BB.Servo.PCA9685.Controller,
+      + |                bus: param([:config, :pca9685_b, :bus]),
+      + |                address: param([:config, :pca9685_b, :address])}
       """)
     end
   end
@@ -91,6 +105,30 @@ defmodule Mix.Tasks.BbServoPca9685.InstallTest do
     end
   end
 
+  describe "generated robot" do
+    test "compiles without warnings with the printed joint added" do
+      igniter =
+        project_with_robot()
+        |> Igniter.compose_task("bb_servo_pca9685.install")
+
+      %{notices: [notice]} = igniter
+
+      robot_source =
+        igniter.rewrite
+        |> Rewrite.source!("lib/test/robot.ex")
+        |> Rewrite.Source.get(:content)
+        |> String.replace("defmodule Test.Robot do", "defmodule #{unique_robot_module()} do")
+        |> String.replace(
+          "link :base_link do\n",
+          "link :base_link do\n#{notice_example(notice)}\n"
+        )
+
+      warnings = capture_io(:stderr, fn -> Code.eval_string(robot_source) end)
+
+      assert warnings == ""
+    end
+  end
+
   describe "idempotency" do
     test "running twice produces no further changes" do
       project_with_robot()
@@ -100,4 +138,14 @@ defmodule Mix.Tasks.BbServoPca9685.InstallTest do
       |> assert_unchanged()
     end
   end
+
+  defp notice_example(notice) do
+    notice
+    |> String.split("\n")
+    |> Enum.drop_while(&(not String.starts_with?(&1, "    ")))
+    |> Enum.take_while(&(&1 == "" or String.starts_with?(&1, "    ")))
+    |> Enum.join("\n")
+  end
+
+  defp unique_robot_module, do: "InstallTestRobot#{System.unique_integer([:positive])}"
 end

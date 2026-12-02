@@ -8,9 +8,17 @@ if Code.ensure_loaded?(Igniter) do
     @moduledoc """
     #{@shortdoc}
 
-    Adds a `BB.Servo.PCA9685.Controller` to your robot module, defines a
-    `:config.:pca9685` param group for the I2C bus and address, and sets the
-    bus name on the robot's child spec in your application module.
+    Adds a `BB.Servo.PCA9685.Controller` to your robot module, with its `bus`
+    and `address` taken from a parameter group named after the controller
+    (`[:config, :pca9685]` by default). The address defaults to `0x40` in the
+    robot module. The bus is written to `config/config.exs` as a startup
+    parameter for the robot.
+
+    The robot reads that configuration when your application starts it with
+    `Application.get_env/3`. A robot created by `bb.install` already does this
+    through its `robot_opts/0` helper. If your application module starts the
+    robot with literal options instead, the installer replaces them with that
+    call.
 
     Actuator and sensor entries belong on individual joints and are not added
     automatically — a snippet is printed for you to copy.
@@ -25,7 +33,8 @@ if Code.ensure_loaded?(Igniter) do
     ## Options
 
     * `--robot` - The robot module (defaults to `{AppPrefix}.Robot`).
-    * `--name` - The controller name (default `pca9685`).
+    * `--name` - The controller name (default `pca9685`). Run the installer again
+      with another name to add a second board.
     * `--bus` - The I2C bus name (default `i2c-1`).
     """
 
@@ -33,7 +42,6 @@ if Code.ensure_loaded?(Igniter) do
 
     alias Igniter.Project.Formatter
 
-    @param_group :pca9685
     @default_bus "i2c-1"
 
     @impl Igniter.Mix.Task
@@ -58,16 +66,16 @@ if Code.ensure_loaded?(Igniter) do
       igniter
       |> Formatter.import_dep(:bb_servo_pca9685)
       |> BB.Igniter.add_controller(robot_module, name, controller_code(name))
-      |> BB.Igniter.add_param_group(robot_module, [:config, @param_group], param_group_body())
-      |> BB.Igniter.set_robot_param_default(robot_module, [:config, @param_group, :bus], bus)
+      |> BB.Igniter.add_param_group(robot_module, [:config, name], param_group_body())
+      |> BB.Igniter.set_robot_param_default(robot_module, [:config, name, :bus], bus)
       |> Igniter.add_notice(topology_snippet(name))
     end
 
     defp controller_code(name) do
       """
       controller :#{name}, {BB.Servo.PCA9685.Controller,
-        bus: param([:config, :#{@param_group}, :bus]),
-        address: param([:config, :#{@param_group}, :address])}
+        bus: param([:config, :#{name}, :bus]),
+        address: param([:config, :#{name}, :address])}
       """
     end
 
@@ -99,6 +107,9 @@ if Code.ensure_loaded?(Igniter) do
 
             sensor :shoulder_feedback,
                    {BB.Sensor.OpenLoopPositionEstimator, actuator: :shoulder_servo}
+
+            link :upper_arm do
+            end
           end
 
       Component names are unique robot-wide, so give each joint's servo and
