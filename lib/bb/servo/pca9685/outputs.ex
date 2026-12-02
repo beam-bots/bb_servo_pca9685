@@ -5,13 +5,14 @@
 defmodule BB.Servo.PCA9685.Outputs do
   @moduledoc false
 
-  # Turns PCA9685 outputs off over a connection of its own, for the safety path.
+  # Turns PCA9685 outputs off over a connection of its own, for the safety
+  # paths that have no live process to go through: `disarm/1` when the
+  # controller is dead or stuck, and boards a parameter change left behind,
+  # whose device has already been released. A live controller turns outputs off
+  # through its `PCA9685.Device` instead.
   #
-  # This deliberately bypasses `PCA9685.Device`: its writes are casts that
-  # discard I2C errors, so they can't confirm anything, and it caps counts at
-  # 4095, so it can't set the full-OFF bit. Writing LEDn_ON == LEDn_OFF (0, 0)
-  # is not a substitute - the datasheet says the two "should never be
-  # programmed with the same values".
+  # Never turn a channel off by writing LEDn_ON == LEDn_OFF - the datasheet
+  # says the two "should never be programmed with the same values".
   #
   # Registers and bits are from the NXP PCA9685 datasheet, Rev. 4, section 7.3.
   # Bit 4 of LEDn_OFF_H forces the output fully off and takes precedence over

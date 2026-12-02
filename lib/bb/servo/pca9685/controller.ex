@@ -58,11 +58,11 @@ defmodule BB.Servo.PCA9685.Controller do
   turns its own channel off.
 
   `disarm/1` does not depend on this process. While the controller is alive it
-  does the work itself. If it has crashed, doesn't answer within a second, or
-  the robot has stopped, `disarm/1` opens the I2C bus from the options it
-  registered and writes to the chip directly. It returns `:ok` only when the
-  chip acknowledged the write and, if an OE pin is configured, the pin was
-  driven high. Otherwise the robot goes to `:error`.
+  does the work itself, through its `PCA9685.Device`. If it has crashed,
+  doesn't answer within a second, or the robot has stopped, `disarm/1` opens
+  the I2C bus from the options it registered and writes to the chip directly.
+  It returns `:ok` only when the chip acknowledged the write and, if an OE pin
+  is configured, the pin was driven high. Otherwise the robot goes to `:error`.
 
   Limits:
 
@@ -129,6 +129,7 @@ defmodule BB.Servo.PCA9685.Controller do
       ]
     ]
 
+  alias BB.Error.Hardware.BusError
   alias BB.Error.Hardware.NoOutputEnablePin
   alias BB.Error.Hardware.OutputDisableFailed
   alias BB.Error.Hardware.PreviousBoardUnsafe
@@ -151,11 +152,11 @@ defmodule BB.Servo.PCA9685.Controller do
   the opts registered in `init/1`: the robot, the controller's name, the bus,
   the address and the OE pin.
 
-  A live controller does the work itself, at its current bus and address and
-  through the device that holds the OE pin. If it is dead, doesn't answer
-  within #{@live_call_timeout}ms, or fails, the outputs are turned off over a
-  fresh I2C connection opened from the registered opts, and the OE pin is
-  requested directly and driven high.
+  A live controller does the work itself, through its `PCA9685.Device`, which
+  is open at its current bus and address and holds the OE pin. If it is dead,
+  doesn't answer within #{@live_call_timeout}ms, or fails, the outputs are
+  turned off over a fresh I2C connection opened from the registered opts, and
+  the OE pin is requested directly and driven high.
 
   Returns `:ok` only when the chip acknowledged the write and, if an OE pin is
   configured, the pin was driven high. Otherwise returns the first failure as
@@ -271,7 +272,11 @@ defmodule BB.Servo.PCA9685.Controller do
 
   @impl BB.Controller
   def handle_call({:pulse_width, channel, microseconds}, _from, state) do
-    result = PCA9685.Device.pulse_width(state.device, channel, microseconds)
+    result =
+      state.device
+      |> PCA9685.Device.pulse_width(channel, microseconds)
+      |> to_bus_error(state)
+
     {:reply, result, state}
   end
 
@@ -303,18 +308,15 @@ defmodule BB.Servo.PCA9685.Controller do
   end
 
   def handle_call(:disarm, _from, state) do
-    result =
-      first_error([
-        Outputs.turn_off_all(state.device_opts[:bus], state.device_opts[:address]),
-        disable_through_device(state)
-      ])
-
+    result = first_error([turn_off_all_through_device(state), disable_through_device(state)])
     {:reply, result, state}
   end
 
   def handle_call({:channel_off, channel}, _from, state) do
     result =
-      Outputs.turn_off_channel(state.device_opts[:bus], state.device_opts[:address], channel)
+      state.device
+      |> PCA9685.Device.channel_off(channel)
+      |> to_bus_error(state)
 
     {:reply, result, state}
   end
@@ -371,6 +373,21 @@ defmodule BB.Servo.PCA9685.Controller do
     _kind, _reason -> :unreachable
   end
 
+  defp turn_off_all_through_device(state),
+    do: state.device |> PCA9685.Device.all_off() |> to_bus_error(state)
+
+  defp to_bus_error(:ok, _state), do: :ok
+
+  defp to_bus_error({:error, reason}, state) do
+    {:error,
+     %BusError{
+       bus: state.device_opts[:bus],
+       address: state.device_opts[:address],
+       operation: :write,
+       reason: reason
+     }}
+  end
+
   # The device holds the OE line, so while it is alive the pin can only be
   # driven through it - requesting the line again would fail as busy.
   defp disable_through_device(%{oe_pin: nil}), do: :ok
@@ -411,11 +428,11 @@ defmodule BB.Servo.PCA9685.Controller do
       else: carried
   end
 
-  # Runs while the old device is still open, so its OE pin is driven high
-  # through the device that holds it. Releasing the device afterwards drives it
-  # high again and frees the line.
+  # Runs while the old device is still open, so the old board is turned off and
+  # its OE pin driven high through the device that holds both. Releasing the
+  # device afterwards drives the pin high again and frees the line.
   defp make_old_hardware_safe(state, new_oe_pin) do
-    all_off = Outputs.turn_off_all(state.device_opts[:bus], state.device_opts[:address])
+    all_off = turn_off_all_through_device(state)
     Enum.each([all_off, disable_through_device(state)], &warn_if_unsafe(&1, state))
 
     case all_off do

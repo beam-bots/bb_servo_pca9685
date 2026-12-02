@@ -19,6 +19,8 @@ defmodule BB.Servo.PCA9685.ControllerTest do
     stub(BB.PubSub, :subscribe, fn TestRobot, [:state_machine], _opts -> {:ok, self()} end)
     stub(PCA9685.Device, :output_enable, fn _device -> :ok end)
     stub(PCA9685.Device, :output_disable, fn _device -> :ok end)
+    stub(PCA9685.Device, :all_off, fn _device -> :ok end)
+    stub(PCA9685.Device, :channel_off, fn _device, _channel -> :ok end)
     :ok
   end
 
@@ -210,6 +212,15 @@ defmodule BB.Servo.PCA9685.ControllerTest do
       assert {:reply, :ok, _state} =
                Controller.handle_call({:pulse_width, 0, 1000}, self(), state)
     end
+
+    test "reports a write the chip doesn't acknowledge as a bus error", %{state: state} do
+      stub(PCA9685.Device, :pulse_width, fn _pid, _ch, _us -> {:error, :i2c_nak} end)
+
+      assert {:reply,
+              {:error,
+               %BusError{bus: "i2c-1", address: 0x40, operation: :write, reason: :i2c_nak}},
+              _state} = Controller.handle_call({:pulse_width, 0, 1000}, self(), state)
+    end
   end
 
   describe "handle_call :output_enable" do
@@ -272,19 +283,17 @@ defmodule BB.Servo.PCA9685.ControllerTest do
   describe "handle_options/2" do
     setup do
       stub_pca9685_success()
-      stub(Circuits.I2C, :open, fn _bus -> {:ok, :bus} end)
-      stub(Circuits.I2C, :write, fn :bus, _address, _data -> :ok end)
-      stub(Circuits.I2C, :close, fn :bus -> :ok end)
+      reject(Circuits.I2C, :open, 1)
       {:ok, state} = Controller.init(default_opts())
       {:ok, state: state}
     end
 
-    test "makes the old board safe before opening the new one" do
+    test "makes the old board safe through its device before opening the new one" do
       {:ok, state} = Controller.init(Keyword.put(default_opts(), :oe_pin, 17))
       old_device = state.device
       test_pid = self()
 
-      expect(Circuits.I2C, :write, fn :bus, 0x40, <<0xFD, 0x10>> ->
+      expect(PCA9685.Device, :all_off, fn ^old_device ->
         send(test_pid, {:step, :old_board_off})
         :ok
       end)
@@ -320,7 +329,7 @@ defmodule BB.Servo.PCA9685.ControllerTest do
       {:ok, state} = Controller.init(Keyword.put(default_opts(), :oe_pin, 17))
       old_device = state.device
 
-      expect(Circuits.I2C, :write, fn :bus, 0x40, <<0xFD, 0x10>> -> :ok end)
+      expect(PCA9685.Device, :all_off, fn ^old_device -> :ok end)
       expect(PCA9685.Device, :output_disable, fn ^old_device -> :ok end)
 
       new_opts = Keyword.put(default_opts(), :oe_pin, 18)
@@ -330,7 +339,7 @@ defmodule BB.Servo.PCA9685.ControllerTest do
     end
 
     test "logs an old board it can't reach, and still switches", %{state: state} do
-      expect(Circuits.I2C, :open, fn "i2c-1" -> {:error, :enoent} end)
+      expect(PCA9685.Device, :all_off, fn _device -> {:error, :i2c_nak} end)
 
       new_opts = Keyword.put(default_opts(), :address, 0x41)
 
@@ -340,11 +349,11 @@ defmodule BB.Servo.PCA9685.ControllerTest do
       assert new_state.device_opts[:address] == 0x41
       assert log =~ "i2c-1"
       assert log =~ "0x40"
-      assert log =~ ":enoent"
+      assert log =~ "write failed - :i2c_nak"
     end
 
     test "leaves the board alone when only the PWM frequency changes", %{state: state} do
-      reject(Circuits.I2C, :open, 1)
+      reject(PCA9685.Device, :all_off, 1)
       reject(PCA9685.Device, :output_disable, 1)
       test_pid = self()
 
@@ -567,7 +576,7 @@ defmodule BB.Servo.PCA9685.ControllerTest do
       state = armed_state()
       old_device = state.device
       expect_acquire_opts()
-      expect(Circuits.I2C, :open, fn "i2c-1" -> {:error, :enoent} end)
+      expect(PCA9685.Device, :all_off, fn ^old_device -> {:error, :i2c_nak} end)
       reject(PCA9685.Device, :output_enable, 1)
       expect(PCA9685.Device, :output_disable, fn ^old_device -> :ok end)
 
@@ -576,7 +585,8 @@ defmodule BB.Servo.PCA9685.ControllerTest do
                                           %PreviousBoardUnsafe{
                                             bus: "i2c-1",
                                             address: 0x40,
-                                            oe_pin: 17
+                                            oe_pin: 17,
+                                            reason: %BusError{operation: :write, reason: :i2c_nak}
                                           } ->
         :ok
       end)
@@ -596,7 +606,7 @@ defmodule BB.Servo.PCA9685.ControllerTest do
       new_device = spawn(fn -> :ok end)
       stub(PCA9685, :acquire, fn _opts -> {:ok, new_device} end)
       stub(BB.Safety, :report_error, fn _robot, _path, _error -> :ok end)
-      expect(Circuits.I2C, :open, fn "i2c-1" -> {:error, :enoent} end)
+      expect(PCA9685.Device, :all_off, fn _old_device -> {:error, :i2c_nak} end)
 
       {{:ok, state}, _log} =
         with_log(fn ->
@@ -782,38 +792,55 @@ defmodule BB.Servo.PCA9685.ControllerTest do
   end
 
   describe "handle_call :disarm" do
-    test "turns every channel fully off at the controller's current bus and address" do
+    setup do
       stub_pca9685_success()
-      {:ok, state} = Controller.init(default_opts())
+      reject(Circuits.I2C, :open, 1)
+      :ok
+    end
 
-      expect(Circuits.I2C, :open, fn "i2c-1" -> {:ok, :bus} end)
-      expect(Circuits.I2C, :write, fn :bus, 0x40, <<0xFD, 0x10>> -> :ok end)
-      expect(Circuits.I2C, :close, fn :bus -> :ok end)
+    test "turns every channel fully off through the device" do
+      {:ok, state} = Controller.init(default_opts())
+      device = state.device
+
+      expect(PCA9685.Device, :all_off, fn ^device -> :ok end)
       reject(PCA9685.Device, :output_disable, 1)
 
       assert {:reply, :ok, _state} = Controller.handle_call(:disarm, self(), state)
     end
 
+    test "reports a write the chip doesn't acknowledge as a bus error" do
+      {:ok, state} = Controller.init(default_opts())
+      expect(PCA9685.Device, :all_off, fn _device -> {:error, :i2c_nak} end)
+
+      assert {:reply,
+              {:error,
+               %BusError{bus: "i2c-1", address: 0x40, operation: :write, reason: :i2c_nak}},
+              _state} = Controller.handle_call(:disarm, self(), state)
+    end
+
     test "also drives the OE pin high through the device that holds it" do
-      stub_pca9685_success()
       {:ok, state} = Controller.init(Keyword.put(default_opts(), :oe_pin, 17))
       device = state.device
 
-      expect(Circuits.I2C, :open, fn "i2c-1" -> {:ok, :bus} end)
-      expect(Circuits.I2C, :write, fn :bus, 0x40, <<0xFD, 0x10>> -> :ok end)
-      expect(Circuits.I2C, :close, fn :bus -> :ok end)
+      expect(PCA9685.Device, :all_off, fn ^device -> :ok end)
       expect(PCA9685.Device, :output_disable, fn ^device -> :ok end)
 
       assert {:reply, :ok, _state} = Controller.handle_call(:disarm, self(), state)
     end
 
-    test "reports an OE pin the device can't drive" do
-      stub_pca9685_success()
+    test "still drives the OE pin high when the write fails" do
       {:ok, state} = Controller.init(Keyword.put(default_opts(), :oe_pin, 17))
+      device = state.device
 
-      stub(Circuits.I2C, :open, fn "i2c-1" -> {:ok, :bus} end)
-      stub(Circuits.I2C, :write, fn :bus, 0x40, <<0xFD, 0x10>> -> :ok end)
-      stub(Circuits.I2C, :close, fn :bus -> :ok end)
+      expect(PCA9685.Device, :all_off, fn ^device -> {:error, :i2c_nak} end)
+      expect(PCA9685.Device, :output_disable, fn ^device -> :ok end)
+
+      assert {:reply, {:error, %BusError{reason: :i2c_nak}}, _state} =
+               Controller.handle_call(:disarm, self(), state)
+    end
+
+    test "reports an OE pin the device can't drive" do
+      {:ok, state} = Controller.init(Keyword.put(default_opts(), :oe_pin, 17))
       expect(PCA9685.Device, :output_disable, fn _device -> {:error, :gpio_fault} end)
 
       assert {:reply,
@@ -824,16 +851,27 @@ defmodule BB.Servo.PCA9685.ControllerTest do
   end
 
   describe "handle_call {:channel_off, channel}" do
-    test "turns the channel fully off" do
+    setup do
       stub_pca9685_success()
+      reject(Circuits.I2C, :open, 1)
       {:ok, state} = Controller.init(default_opts())
+      {:ok, state: state}
+    end
 
-      expect(Circuits.I2C, :open, fn "i2c-1" -> {:ok, :bus} end)
-      # LED3_OFF_H (0x09 + 4 * 3) with the full-OFF bit set.
-      expect(Circuits.I2C, :write, fn :bus, 0x40, <<0x15, 0x10>> -> :ok end)
-      expect(Circuits.I2C, :close, fn :bus -> :ok end)
+    test "turns the channel fully off through the device", %{state: state} do
+      device = state.device
+      expect(PCA9685.Device, :channel_off, fn ^device, 3 -> :ok end)
 
       assert {:reply, :ok, _state} = Controller.handle_call({:channel_off, 3}, self(), state)
+    end
+
+    test "reports a write the chip doesn't acknowledge as a bus error", %{state: state} do
+      expect(PCA9685.Device, :channel_off, fn _device, 3 -> {:error, :i2c_nak} end)
+
+      assert {:reply,
+              {:error,
+               %BusError{bus: "i2c-1", address: 0x40, operation: :write, reason: :i2c_nak}},
+              _state} = Controller.handle_call({:channel_off, 3}, self(), state)
     end
   end
 

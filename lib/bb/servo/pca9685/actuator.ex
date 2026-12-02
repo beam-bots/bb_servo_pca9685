@@ -22,6 +22,10 @@ defmodule BB.Servo.PCA9685.Actuator do
      `BB.Actuator.publish_begin_motion/3` (which handles the
      motor → joint-space conversion)
 
+  If the chip doesn't acknowledge the write, the command is answered with a
+  `BB.Error.Hardware.BusError` and logged, and nothing is published. Only a
+  `delivery: :pubsub` caller sees that answer.
+
   ## Example DSL Usage
 
       controllers do
@@ -82,6 +86,8 @@ defmodule BB.Servo.PCA9685.Actuator do
   alias BB.Process, as: BBProcess
   alias BB.Servo.PCA9685.Outputs
 
+  require Logger
+
   @live_call_timeout 1_000
 
   @doc """
@@ -92,7 +98,7 @@ defmodule BB.Servo.PCA9685.Actuator do
   channel, and the bus and address the controller was driving when this
   actuator started.
 
-  A live controller does the write itself, at its current bus and address. If
+  A live controller does the write itself, through its `PCA9685.Device`. If
   it is dead, doesn't answer within #{@live_call_timeout}ms, or fails, the
   channel is turned off over a fresh I2C connection opened from the registered
   opts.
@@ -211,11 +217,7 @@ defmodule BB.Servo.PCA9685.Actuator do
   defp set_initial_position(state) do
     pulse = round(state.current_pulse)
 
-    case BBProcess.call(state.bb.robot, state.controller, {:pulse_width, state.channel, pulse}) do
-      :ok -> :ok
-      {:ok, _} -> :ok
-      {:error, _} = error -> error
-    end
+    BBProcess.call(state.bb.robot, state.controller, {:pulse_width, state.channel, pulse})
   end
 
   # This driver implements position commands, and stops by cutting the pulse train. Declaring that here means anything
@@ -255,7 +257,7 @@ defmodule BB.Servo.PCA9685.Actuator do
            state.controller,
            {:pulse_width, state.channel, new_pulse}
          ) do
-      result when result == :ok or (is_tuple(result) and elem(result, 0) == :ok) ->
+      :ok ->
         travel_distance = abs(state.current_motor_angle - clamped_motor_angle)
 
         travel_time_ms =
@@ -276,8 +278,13 @@ defmodule BB.Servo.PCA9685.Actuator do
 
         {:noreply, %{state | current_pulse: new_pulse, current_motor_angle: clamped_motor_angle}}
 
-      {:error, _reason} ->
-        {:noreply, state}
+      {:error, error} ->
+        Logger.warning(
+          "PCA9685 actuator #{inspect(state.name)} could not set its pulse width: " <>
+            Exception.message(error)
+        )
+
+        {:reply, {:error, error}, state}
     end
   end
 

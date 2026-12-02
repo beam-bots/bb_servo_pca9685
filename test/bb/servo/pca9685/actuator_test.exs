@@ -168,6 +168,26 @@ defmodule BB.Servo.PCA9685.ActuatorTest do
       assert_receive :initial_pulse_sent
     end
 
+    test "stops with the controller's error when the initial pulse can't be written" do
+      error = %BusError{bus: "i2c-1", address: 0x40, operation: :write, reason: :i2c_nak}
+
+      stub(BB.Process, :call, fn
+        TestRobot, @controller_name, :i2c_device -> {:ok, @i2c_device}
+        TestRobot, @controller_name, {:pulse_width, 3, _pulse} -> {:error, error}
+      end)
+
+      stub(BB.Safety, :register, fn _module, _opts -> :ok end)
+
+      opts = [
+        bb: default_bb_context(),
+        channel: 3,
+        controller: @controller_name,
+        motor_profile: motor_profile()
+      ]
+
+      assert {:stop, ^error} = Actuator.init(opts)
+    end
+
     test "registers for disarm with the controller's bus and address, before the first pulse" do
       test_pid = self()
 
@@ -423,6 +443,25 @@ defmodule BB.Servo.PCA9685.ActuatorTest do
       assert opts[:target_position] == 0.5
       assert is_integer(opts[:expected_arrival])
       assert opts[:expected_arrival] >= before + round(0.5 / 1.0 * 1000)
+    end
+
+    test "replies with the controller's error, and publishes nothing, when the pulse can't be written",
+         %{state: state} do
+      error = %BusError{bus: "i2c-1", address: 0x40, operation: :write, reason: :i2c_nak}
+
+      expect(BB.Process, :call, fn TestRobot, @controller_name, {:pulse_width, 0, _pulse} ->
+        {:error, error}
+      end)
+
+      reject(BB.Actuator, :publish_begin_motion, 3)
+
+      {result, log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          Actuator.handle_command(position_command(0.5), state)
+        end)
+
+      assert {:reply, {:error, ^error}, ^state} = result
+      assert log =~ "i2c_nak"
     end
 
     test "calculates expected arrival based on velocity", %{state: state} do

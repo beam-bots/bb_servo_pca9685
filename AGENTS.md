@@ -59,7 +59,9 @@ Actuator (GenServer) --publishes--> BeginMotion --> OpenLoopPositionEstimator
 
 - **Outputs** (`lib/bb/servo/pca9685/outputs.ex`) - Turns outputs fully off over a
   `Circuits.I2C` connection of its own, and drives the OE pin high with
-  `Circuits.GPIO`. Used by both `disarm/1` callbacks and by `Command.Stop`.
+  `Circuits.GPIO`. The fallback for paths with no live device to go through:
+  both `disarm/1` callbacks when the controller is unreachable, and the boards
+  in `unsafe_boards`.
 
 ### Safety
 
@@ -70,15 +72,16 @@ The controller and every actuator register with `BB.Safety`, and each
   registers again whenever `handle_options/2` reopens the device. Before a
   reopen that changes the bus, address or OE pin, it sets the old board's
   full-OFF bit and drives the old OE pin high. That is best effort: a failure is
-  logged and the switch goes ahead. `disarm/1`
-  calls the live controller (`:disarm`, bounded at 1s), which sets the
-  ALL_LED_OFF_H full-OFF bit over I2C and drives OE high through the device that
+  logged and the switch goes ahead. `disarm/1` calls the live controller
+  (`:disarm`, bounded at 1s), which sets the ALL_LED_OFF_H full-OFF bit with
+  `PCA9685.Device.all_off/1` and drives OE high through the same device, which
   holds the pin. If the call fails, `disarm/1` makes the same I2C write from the
   registered opts and requests the OE pin itself, already high.
 - **Actuator** asks the controller for its `bus` and `address` (`:i2c_device`) in
   `init/1`, and registers them with `robot`, `controller` and `channel` before the
   first pulse goes out. `disarm/1` calls the live controller
-  (`{:channel_off, channel}`) and falls back to setting that channel's
+  (`{:channel_off, channel}`, which uses `PCA9685.Device.channel_off/2`) and
+  falls back to setting that channel's
   LEDn_OFF_H full-OFF bit directly.
 - **The OE pin is the arm gate.** With an `oe_pin`, the controller subscribes to
   `[:state_machine]` in `init/1` (before it reads `BB.Safety.armed?/1`, so no
@@ -98,10 +101,11 @@ The controller and every actuator register with `BB.Safety`, and each
 - `:ok` means the chip acknowledged the write, and OE went high if configured.
   Anything else is a `BB.Error.Hardware.BusError` or
   `BB.Error.Hardware.OutputDisableFailed`, and the robot latches `:error`.
-- `Outputs` bypasses `PCA9685.Device` on purpose. The device's writes are
-  casts that drop I2C errors, its guards cap counts at 4095 so it can't set the
-  full-OFF bit, and `pulse_width/3` rejects `0`. Never turn a channel off by
-  writing equal ON and OFF counts: the datasheet says they must never match.
+- While the controller is alive, every write goes through its
+  `PCA9685.Device`, whose `{:error, reason}` the controller turns into a
+  `BB.Error.Hardware.BusError` (`operation: :write`). `Outputs` is only for the
+  paths with no live device. Never turn a channel off by writing equal ON and
+  OFF counts: the datasheet says they must never match.
 - **Without an OE pin, every safe state depends on the I2C bus.** Disarm, the
   old-board shutdown on a switch and the reset on open all go over I2C, so a
   faulty bus on a powered board leaves the servos on their last pulses with the
@@ -199,9 +203,12 @@ end
 
 Tests use Mimic to mock `BB`, `BB.Process`, `BB.Robot`, `BB.Safety`, `PCA9685`, `PCA9685.Device`, `Circuits.I2C` and `Circuits.GPIO`. Test support modules are in `test/support/`.
 
-`disarm/1` is tested with no controller running: `TestRobot` has no registry, so
-the live call fails the way it does after a crash, and the tests assert the
-I2C and GPIO calls that turn the outputs off.
+The live paths (`:disarm`, `{:channel_off, channel}`, `{:pulse_width, ...}` and
+the old-board shutdown in `handle_options/2`) are tested against
+`PCA9685.Device` mocks, and refuse any `Circuits.I2C` call. `disarm/1` is tested
+with no controller running: `TestRobot` has no registry, so the live call fails
+the way it does after a crash, and the tests assert the I2C and GPIO calls that
+turn the outputs off.
 
 ## Dependencies
 
