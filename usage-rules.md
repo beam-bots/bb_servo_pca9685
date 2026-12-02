@@ -119,12 +119,16 @@ BB.Actuator.set_position(MyRobot.Robot, :shoulder_servo, 0.5, delivery: :direct)
 - **Don't try to set the servo's travel range or speed on the actuator.** There
   is no such option — it derives everything from the joint `limit`. Widen the
   joint limit or adjust `:min_pulse`/`:max_pulse` to match the physical servo.
-- **Don't lean on `disarm/1` as a power cut if the controller might be dead.**
-  Both the actuator's disarm (pulse → 0) and the controller's disarm (OE pin
-  high) route through the live controller process; if it has crashed the disarm
-  fails and the robot enters `:error`. For a kill that survives a dead
-  controller, wire `:oe_pin` — a clean controller shutdown pulls it high in the
-  device's `terminate/2`.
+- **Don't treat a disarm as cutting servo power.** It sets the PCA9685's
+  full-OFF bit on every channel, and drives `:oe_pin` high if one is wired,
+  whether or not the controller process is alive. That stops the pulse trains,
+  but some digital servos hold their last position without pulses, and only
+  removing servo power makes those safe. If the I2C bus can't be reached, the
+  disarm fails and the robot enters `:error`.
+- **Don't turn a channel off with a zero pulse width or equal ON/OFF counts.**
+  `PCA9685.Device.pulse_width/3` rejects `0`, and the datasheet says LEDn_ON
+  and LEDn_OFF must never hold the same value. Send `BB.Message.Actuator.Command.Stop`,
+  which sets the channel's full-OFF bit.
 - **Don't expect the controller to run under simulation.** Controllers default
   to `simulation: :omit`, so the real PCA9685 controller does not start; set
   `simulation: :mock` or `:start` on the entry if you need it. Actuators are

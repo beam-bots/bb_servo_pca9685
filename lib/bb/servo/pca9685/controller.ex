@@ -31,18 +31,38 @@ defmodule BB.Servo.PCA9685.Controller do
 
   ## Safety
 
-  This controller implements the `BB.Controller` behaviour. When the robot is disarmed
-  or crashes, the OE pin is pulled high to disable all servo outputs. If no OE pin
-  is configured, the disarm callback returns `:ok` (individual actuators handle
-  their own channel disarm).
+  The controller registers with `BB.Safety`. Its `disarm/1` sets the chip's
+  ALL_LED full-OFF bit, which stops the pulse train on every channel, and drives
+  the OE pin high if one is configured. Each `BB.Servo.PCA9685.Actuator` also
+  turns its own channel off.
 
-  Both the I2C bus handle and the OE GPIO live inside the wrapped device process, so
-  `disarm/1` can only reach the hardware while the controller process is alive. If the
-  controller has crashed or is wedged, the disarm call fails and returns
-  `{:error, reason}`, driving the robot into the `:error` state rather than falsely
-  reporting success. For a hardware-independent kill that survives a dead controller,
-  wire an `:oe_pin`: a clean controller shutdown pulls it high via the device's
-  `terminate/2`.
+  `disarm/1` does not depend on this process. While the controller is alive it
+  does the work itself. If it has crashed, doesn't answer within a second, or
+  the robot has stopped, `disarm/1` opens the I2C bus from the options it
+  registered and writes to the chip directly. It returns `:ok` only when the
+  chip acknowledged the write and, if an OE pin is configured, the pin was
+  driven high. Otherwise the robot goes to `:error`.
+
+  Limits:
+
+  - If the bus can't be opened or the chip doesn't acknowledge, the disarm fails
+    and the robot goes to `:error`. A board that has lost power is already off,
+    because full-OFF is its power-on state, but the software can't tell that
+    apart from a broken bus.
+  - Most RC servos go limp when their pulse train stops. Some digital servos
+    hold their last position instead, and for those only cutting servo power
+    makes them safe.
+  - When `disarm/1` drives the OE pin directly, the pin is released when the
+    callback returns. What a released GPIO line does is up to the GPIO driver,
+    and some breakout boards pull OE low (outputs enabled). Fit a pull-up if
+    OE has to stay high with nothing driving it. The full-OFF bit stays set
+    either way.
+  - While the controller is alive but stuck, its device still holds the OE
+    pin, so the direct request fails and the robot goes to `:error`, even when
+    the I2C write succeeded.
+  - When a parameter change moves the controller to another bus or address, the
+    board it leaves keeps its last outputs. Disarm covers the board the
+    controller is driving now.
   """
   use BB.Controller,
     options_schema: [
@@ -69,30 +89,42 @@ defmodule BB.Servo.PCA9685.Controller do
     ]
 
   alias BB.Error.Hardware.NoOutputEnablePin
+  alias BB.Error.Hardware.OutputDisableFailed
+  alias BB.Process, as: BBProcess
+  alias BB.Servo.PCA9685.Outputs
+
+  @live_call_timeout 1_000
 
   @doc """
-  Disable all servo outputs by pulling the OE pin high.
+  Turn every output on the PCA9685 fully off, and drive the OE pin high if one
+  is configured.
 
-  Called by `BB.Safety.Controller` when the robot is disarmed or crashes.
-  If no OE pin is configured, returns :ok (individual actuators handle their channels).
+  Called by `BB.Safety.Controller` when the robot is disarmed or crashes, with
+  the opts registered in `init/1`: the robot, the controller's name, the bus,
+  the address and the OE pin.
 
-  Note: This callback calls through the Controller GenServer, so it only works
-  if the Controller process is still alive. If the call cannot be delivered the
-  hardware cannot be made safe, so `{:error, reason}` is returned (driving the
-  robot into the `:error` state) rather than a false `:ok`.
+  A live controller does the work itself, at its current bus and address and
+  through the device that holds the OE pin. If it is dead, doesn't answer
+  within #{@live_call_timeout}ms, or fails, the outputs are turned off over a
+  fresh I2C connection opened from the registered opts, and the OE pin is
+  requested directly and driven high.
+
+  Returns `:ok` only when the chip acknowledged the write and, if an OE pin is
+  configured, the pin was driven high. Otherwise returns the first failure as
+  a `BB.Error.Hardware.BusError` or `BB.Error.Hardware.OutputDisableFailed`,
+  and the robot goes to `:error`. Both are always attempted.
   """
   @impl BB.Controller
   def disarm(opts) do
-    name = Keyword.fetch!(opts, :name)
+    case call_live(Keyword.fetch!(opts, :robot), Keyword.fetch!(opts, :name), :disarm) do
+      :ok ->
+        :ok
 
-    try do
-      case GenServer.call(name, :output_disable) do
-        :ok -> :ok
-        {:error, %NoOutputEnablePin{}} -> :ok
-        {:error, reason} -> {:error, reason}
-      end
-    catch
-      :exit, reason -> {:error, {:exit, reason}}
+      _unreachable_or_failed ->
+        first_error([
+          Outputs.turn_off_all(Keyword.fetch!(opts, :bus), Keyword.fetch!(opts, :address)),
+          disable_directly(opts[:oe_pin], opts[:name])
+        ])
     end
   end
 
@@ -108,14 +140,10 @@ defmodule BB.Servo.PCA9685.Controller do
           device: device,
           device_opts: device_opts,
           oe_pin: opts[:oe_pin],
-          name: bb.name
+          name: List.last(bb.path)
         }
 
-        BB.Safety.register(__MODULE__,
-          robot: state.bb.robot,
-          path: state.bb.path,
-          opts: [name: state.name]
-        )
+        register_for_disarm(state)
 
         {:ok, state}
 
@@ -145,7 +173,9 @@ defmodule BB.Servo.PCA9685.Controller do
 
     case PCA9685.acquire(device_opts) do
       {:ok, device} ->
-        {:ok, %{state | device: device, device_opts: device_opts, oe_pin: oe_pin}}
+        state = %{state | device: device, device_opts: device_opts, oe_pin: oe_pin}
+        register_for_disarm(state)
+        {:ok, state}
 
       {:error, reason} ->
         {:stop, reason}
@@ -188,6 +218,27 @@ defmodule BB.Servo.PCA9685.Controller do
     {:reply, result, state}
   end
 
+  def handle_call(:disarm, _from, state) do
+    result =
+      first_error([
+        Outputs.turn_off_all(state.device_opts[:bus], state.device_opts[:address]),
+        disable_through_device(state)
+      ])
+
+    {:reply, result, state}
+  end
+
+  def handle_call({:channel_off, channel}, _from, state) do
+    result =
+      Outputs.turn_off_channel(state.device_opts[:bus], state.device_opts[:address], channel)
+
+    {:reply, result, state}
+  end
+
+  def handle_call(:i2c_device, _from, state) do
+    {:reply, {:ok, Keyword.take(state.device_opts, [:bus, :address])}, state}
+  end
+
   @impl BB.Controller
   def terminate(_reason, state) do
     # A failed reopen in `handle_options/2` stops the controller with the
@@ -195,4 +246,46 @@ defmodule BB.Servo.PCA9685.Controller do
     if Process.alive?(state.device), do: PCA9685.release(state.device)
     :ok
   end
+
+  # Everything `disarm/1` needs to reach the chip without this process.
+  defp register_for_disarm(state) do
+    BB.Safety.register(__MODULE__,
+      robot: state.bb.robot,
+      path: state.bb.path,
+      opts: [
+        robot: state.bb.robot,
+        name: state.name,
+        bus: state.device_opts[:bus],
+        address: state.device_opts[:address],
+        oe_pin: state.oe_pin
+      ]
+    )
+  end
+
+  # A robot that has stopped has no registry left to look the name up in, which
+  # raises rather than exits. Either way the hardware is reached directly.
+  defp call_live(robot, name, request) do
+    BBProcess.call(robot, name, request, @live_call_timeout)
+  catch
+    _kind, _reason -> :unreachable
+  end
+
+  # The device holds the OE line, so while it is alive the pin can only be
+  # driven through it - requesting the line again would fail as busy.
+  defp disable_through_device(%{oe_pin: nil}), do: :ok
+
+  defp disable_through_device(state) do
+    case PCA9685.Device.output_disable(state.device) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        {:error, %OutputDisableFailed{controller: state.name, pin: state.oe_pin, reason: reason}}
+    end
+  end
+
+  defp disable_directly(nil, _controller), do: :ok
+  defp disable_directly(oe_pin, controller), do: Outputs.disable(oe_pin, controller)
+
+  defp first_error(results), do: Enum.find(results, :ok, &match?({:error, _}, &1))
 end

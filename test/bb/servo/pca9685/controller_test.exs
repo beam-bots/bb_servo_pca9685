@@ -6,26 +6,34 @@ defmodule BB.Servo.PCA9685.ControllerTest do
   use ExUnit.Case, async: true
   use Mimic
 
+  alias BB.Error.Hardware.BusError
   alias BB.Error.Hardware.NoOutputEnablePin
+  alias BB.Error.Hardware.OutputDisableFailed
   alias BB.Servo.PCA9685.Controller
 
-  defmodule OutputDisableStub do
+  defmodule ReplyStub do
     @moduledoc false
     use GenServer
 
-    def start_link({reply, name}), do: GenServer.start_link(__MODULE__, reply, name: name)
+    def start_link({test_pid, reply, name}),
+      do: GenServer.start_link(__MODULE__, {test_pid, reply}, name: name)
 
     @impl GenServer
-    def init(reply), do: {:ok, reply}
+    def init(state), do: {:ok, state}
 
     @impl GenServer
-    def handle_call(:output_disable, _from, reply), do: {:reply, reply, reply}
+    def handle_call(request, _from, {test_pid, reply} = state) do
+      send(test_pid, {:called, request})
+      {:reply, reply, state}
+    end
   end
 
   @controller_name :test_pca9685
 
+  # The context `BB.Controller.Server` passes: the robot and the path, and no
+  # name - the controller's name is the last element of its path.
   defp default_bb_context do
-    %{robot: TestRobot, path: [@controller_name], name: @controller_name}
+    %{robot: TestRobot, path: [@controller_name]}
   end
 
   defp default_opts do
@@ -101,6 +109,31 @@ defmodule BB.Servo.PCA9685.ControllerTest do
       assert_receive {:acquire_opts, acquire_opts}
       assert acquire_opts[:oe_pin] == 25
       assert state.oe_pin == 25
+    end
+
+    test "registers everything disarm/1 needs to reach the chip without it" do
+      stub_pca9685_success()
+      test_pid = self()
+
+      expect(BB.Safety, :register, fn Controller, opts ->
+        send(test_pid, {:registered, opts})
+        :ok
+      end)
+
+      {:ok, _state} = Controller.init(Keyword.put(default_opts(), :oe_pin, 17))
+
+      assert_received {:registered, registration}
+      assert registration[:robot] == TestRobot
+      assert registration[:path] == [@controller_name]
+
+      assert Enum.sort(registration[:opts]) ==
+               Enum.sort(
+                 robot: TestRobot,
+                 name: @controller_name,
+                 bus: "i2c-1",
+                 address: 0x40,
+                 oe_pin: 17
+               )
     end
 
     test "fails when PCA9685.acquire fails" do
@@ -255,6 +288,21 @@ defmodule BB.Servo.PCA9685.ControllerTest do
       assert acquire_opts[:bus] == "i2c-2"
     end
 
+    test "re-registers for disarm at the new address", %{state: state} do
+      test_pid = self()
+
+      expect(BB.Safety, :register, fn Controller, registration ->
+        send(test_pid, {:registered, registration[:opts]})
+        :ok
+      end)
+
+      new_opts = Keyword.put(default_opts(), :address, 0x41)
+
+      assert {:ok, _state} = Controller.handle_options(new_opts, state)
+      assert_received {:registered, disarm_opts}
+      assert disarm_opts[:address] == 0x41
+    end
+
     test "stops when the new device can't be opened", %{state: state} do
       stub(PCA9685, :acquire, fn _opts -> {:error, :device_not_found} end)
 
@@ -296,34 +344,188 @@ defmodule BB.Servo.PCA9685.ControllerTest do
     end
   end
 
-  describe "disarm/1" do
-    test "returns :ok when the controller disables output" do
-      name = unique_name()
-      start_supervised!(%{id: name, start: {OutputDisableStub, :start_link, [{:ok, name}]}})
-
-      assert :ok = Controller.disarm(name: name)
+  describe "disarm/1 with the controller gone" do
+    # `TestRobot` has no registry, so a real `BB.Process.call/4` can't reach the
+    # controller - the situation after a crash or once the robot has stopped.
+    defp disarm_opts(overrides \\ []) do
+      Keyword.merge(
+        [robot: TestRobot, name: @controller_name, bus: "i2c-1", address: 0x40, oe_pin: nil],
+        overrides
+      )
     end
 
-    test "treats a missing OE pin as :ok" do
-      name = unique_name()
-      reply = {:error, %NoOutputEnablePin{controller: name}}
-      start_supervised!(%{id: name, start: {OutputDisableStub, :start_link, [{reply, name}]}})
+    test "turns every channel fully off over a fresh I2C connection" do
+      expect(Circuits.I2C, :open, fn "i2c-1" -> {:ok, :bus} end)
+      # ALL_LED_OFF_H with the full-OFF bit set.
+      expect(Circuits.I2C, :write, fn :bus, 0x40, <<0xFD, 0x10>> -> :ok end)
+      expect(Circuits.I2C, :close, fn :bus -> :ok end)
+      reject(Circuits.GPIO, :open, 3)
 
-      assert :ok = Controller.disarm(name: name)
+      assert :ok = Controller.disarm(disarm_opts())
     end
 
-    test "propagates a hardware error" do
-      name = unique_name()
-      reply = {:error, :i2c_fault}
-      start_supervised!(%{id: name, start: {OutputDisableStub, :start_link, [{reply, name}]}})
+    test "also drives the OE pin high when one is configured" do
+      expect(Circuits.I2C, :open, fn "i2c-1" -> {:ok, :bus} end)
+      expect(Circuits.I2C, :write, fn :bus, 0x40, <<0xFD, 0x10>> -> :ok end)
+      expect(Circuits.I2C, :close, fn :bus -> :ok end)
+      expect(Circuits.GPIO, :open, fn 17, :output, [initial_value: 1] -> {:ok, :oe} end)
+      expect(Circuits.GPIO, :close, fn :oe -> :ok end)
 
-      assert {:error, :i2c_fault} = Controller.disarm(name: name)
+      assert :ok = Controller.disarm(disarm_opts(oe_pin: 17))
     end
 
-    test "returns an error when the controller process is dead" do
-      assert {:error, {:exit, _reason}} = Controller.disarm(name: unique_name())
+    test "still drives the OE pin high when the bus can't be opened, and reports the bus" do
+      expect(Circuits.I2C, :open, fn "i2c-1" -> {:error, :enoent} end)
+      expect(Circuits.GPIO, :open, fn 17, :output, [initial_value: 1] -> {:ok, :oe} end)
+      expect(Circuits.GPIO, :close, fn :oe -> :ok end)
+
+      assert {:error, %BusError{bus: "i2c-1", address: 0x40, operation: :open, reason: :enoent}} =
+               Controller.disarm(disarm_opts(oe_pin: 17))
+    end
+
+    test "reports a write the chip doesn't acknowledge" do
+      expect(Circuits.I2C, :open, fn "i2c-1" -> {:ok, :bus} end)
+      expect(Circuits.I2C, :write, fn :bus, 0x40, _data -> {:error, :i2c_nak} end)
+      expect(Circuits.I2C, :close, fn :bus -> :ok end)
+
+      assert {:error, %BusError{operation: :write, reason: :i2c_nak}} =
+               Controller.disarm(disarm_opts())
+    end
+
+    test "reports an OE pin it can't drive" do
+      expect(Circuits.I2C, :open, fn "i2c-1" -> {:ok, :bus} end)
+      expect(Circuits.I2C, :write, fn :bus, 0x40, <<0xFD, 0x10>> -> :ok end)
+      expect(Circuits.I2C, :close, fn :bus -> :ok end)
+      expect(Circuits.GPIO, :open, fn 17, :output, [initial_value: 1] -> {:error, :busy} end)
+
+      assert {:error, %OutputDisableFailed{controller: @controller_name, pin: 17, reason: :busy}} =
+               Controller.disarm(disarm_opts(oe_pin: 17))
+    end
+
+    test "falls back to the hardware when a live controller doesn't answer" do
+      expect(BB.Process, :call, fn TestRobot, @controller_name, :disarm, timeout ->
+        exit({:timeout, {GenServer, :call, [@controller_name, :disarm, timeout]}})
+      end)
+
+      expect(Circuits.I2C, :open, fn "i2c-1" -> {:ok, :bus} end)
+      expect(Circuits.I2C, :write, fn :bus, 0x40, <<0xFD, 0x10>> -> :ok end)
+      expect(Circuits.I2C, :close, fn :bus -> :ok end)
+
+      assert :ok = Controller.disarm(disarm_opts())
     end
   end
 
-  defp unique_name, do: :"pca9685_disarm_#{System.unique_integer([:positive])}"
+  describe "disarm/1 with a live controller" do
+    setup do
+      robot = :"pca9685_robot_#{System.unique_integer([:positive])}"
+      start_supervised!({Registry, keys: :unique, name: BB.Process.registry_name(robot)})
+      {:ok, robot: robot}
+    end
+
+    defp start_live_controller(robot, reply) do
+      start_supervised!({ReplyStub, {self(), reply, BB.Process.via(robot, @controller_name)}})
+    end
+
+    test "asks the controller to turn the outputs off itself", %{robot: robot} do
+      start_live_controller(robot, :ok)
+      reject(Circuits.I2C, :open, 1)
+
+      assert :ok =
+               Controller.disarm(
+                 robot: robot,
+                 name: @controller_name,
+                 bus: "i2c-1",
+                 address: 0x40,
+                 oe_pin: nil
+               )
+
+      assert_received {:called, :disarm}
+    end
+
+    test "falls back to the hardware when the controller reports a failure", %{robot: robot} do
+      start_live_controller(
+        robot,
+        {:error, %BusError{bus: "i2c-1", address: 0x40, operation: :write, reason: :i2c_nak}}
+      )
+
+      expect(Circuits.I2C, :open, fn "i2c-1" -> {:ok, :bus} end)
+      expect(Circuits.I2C, :write, fn :bus, 0x40, <<0xFD, 0x10>> -> :ok end)
+      expect(Circuits.I2C, :close, fn :bus -> :ok end)
+
+      assert :ok =
+               Controller.disarm(
+                 robot: robot,
+                 name: @controller_name,
+                 bus: "i2c-1",
+                 address: 0x40,
+                 oe_pin: nil
+               )
+    end
+  end
+
+  describe "handle_call :disarm" do
+    test "turns every channel fully off at the controller's current bus and address" do
+      stub_pca9685_success()
+      {:ok, state} = Controller.init(default_opts())
+
+      expect(Circuits.I2C, :open, fn "i2c-1" -> {:ok, :bus} end)
+      expect(Circuits.I2C, :write, fn :bus, 0x40, <<0xFD, 0x10>> -> :ok end)
+      expect(Circuits.I2C, :close, fn :bus -> :ok end)
+      reject(PCA9685.Device, :output_disable, 1)
+
+      assert {:reply, :ok, _state} = Controller.handle_call(:disarm, self(), state)
+    end
+
+    test "also drives the OE pin high through the device that holds it" do
+      stub_pca9685_success()
+      {:ok, state} = Controller.init(Keyword.put(default_opts(), :oe_pin, 17))
+      device = state.device
+
+      expect(Circuits.I2C, :open, fn "i2c-1" -> {:ok, :bus} end)
+      expect(Circuits.I2C, :write, fn :bus, 0x40, <<0xFD, 0x10>> -> :ok end)
+      expect(Circuits.I2C, :close, fn :bus -> :ok end)
+      expect(PCA9685.Device, :output_disable, fn ^device -> :ok end)
+
+      assert {:reply, :ok, _state} = Controller.handle_call(:disarm, self(), state)
+    end
+
+    test "reports an OE pin the device can't drive" do
+      stub_pca9685_success()
+      {:ok, state} = Controller.init(Keyword.put(default_opts(), :oe_pin, 17))
+
+      stub(Circuits.I2C, :open, fn "i2c-1" -> {:ok, :bus} end)
+      stub(Circuits.I2C, :write, fn :bus, 0x40, <<0xFD, 0x10>> -> :ok end)
+      stub(Circuits.I2C, :close, fn :bus -> :ok end)
+      expect(PCA9685.Device, :output_disable, fn _device -> {:error, :gpio_fault} end)
+
+      assert {:reply,
+              {:error,
+               %OutputDisableFailed{controller: @controller_name, pin: 17, reason: :gpio_fault}},
+              _state} = Controller.handle_call(:disarm, self(), state)
+    end
+  end
+
+  describe "handle_call {:channel_off, channel}" do
+    test "turns the channel fully off" do
+      stub_pca9685_success()
+      {:ok, state} = Controller.init(default_opts())
+
+      expect(Circuits.I2C, :open, fn "i2c-1" -> {:ok, :bus} end)
+      # LED3_OFF_H (0x09 + 4 * 3) with the full-OFF bit set.
+      expect(Circuits.I2C, :write, fn :bus, 0x40, <<0x15, 0x10>> -> :ok end)
+      expect(Circuits.I2C, :close, fn :bus -> :ok end)
+
+      assert {:reply, :ok, _state} = Controller.handle_call({:channel_off, 3}, self(), state)
+    end
+  end
+
+  describe "handle_call :i2c_device" do
+    test "returns the bus and address the controller is driving" do
+      stub_pca9685_success()
+      {:ok, state} = Controller.init(default_opts())
+
+      assert {:reply, {:ok, [bus: "i2c-1", address: 0x40]}, _state} =
+               Controller.handle_call(:i2c_device, self(), state)
+    end
+  end
 end

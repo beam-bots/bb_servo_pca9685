@@ -307,6 +307,24 @@ When a position command is processed:
    - `command_id` - correlation ID (if provided)
    - `command_type` - `:position`
 
+### Disarming
+
+Disarming the robot, or a crash, stops every servo's pulse train. The
+controller sets the PCA9685's ALL_LED full-OFF bit and drives the OE pin high if
+you've wired one. Each actuator also sets the full-OFF bit on its own channel.
+
+Neither needs the controller process to be alive. A live controller does the
+writes itself. If it has crashed, doesn't answer within a second, or the robot
+has stopped, `disarm/1` opens the I2C bus from the options it registered and
+writes to the chip directly. A disarm reports success only when the chip
+acknowledged the write, and the OE pin went high if one is configured.
+Otherwise the robot goes to `:error`, which means the outputs may still be
+live.
+
+Disarming does not cut servo power. Most RC servos go limp when their pulse
+train stops, but some digital servos hold their last position. The remaining
+limits are listed under *Safety* in `BB.Servo.PCA9685.Controller`.
+
 ## Documentation
 
 Full documentation is available at [HexDocs](https://hexdocs.pm/bb_servo_pca9685).

@@ -233,8 +233,8 @@ iex> BB.Command.await(command)
 ```
 
 Each command you declare in the `commands` section becomes a function on the
-robot module. Disarming works the same way, and pulls the PCA9685's OE pin high
-if you've wired one:
+robot module. Disarming works the same way. It stops every servo's pulse train,
+and pulls the PCA9685's OE pin high if you've wired one:
 
 ```elixir
 iex> {:ok, command} = MyRobot.Robot.disarm()
@@ -577,10 +577,11 @@ This is useful for:
 - Reducing power consumption when idle
 
 Disarming pulls OE high for you, and a clean controller shutdown does the same
-in the device's `terminate/2`. That makes `oe_pin` the only kill that survives a
-dead controller process — both the actuator's disarm and the controller's own
-route through the live controller, so if it has crashed, the disarm fails and
-the robot enters `:error`.
+in the device's `terminate/2`. Disarming also sets the chip's full-OFF bit on
+every channel, so it stops the servos with or without an OE pin, and with or
+without a live controller process: if the controller has crashed, the disarm
+opens the I2C bus itself. If the board can't be reached, the robot enters
+`:error`.
 
 ## Next Steps
 

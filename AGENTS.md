@@ -57,6 +57,37 @@ Actuator (GenServer) --publishes--> BeginMotion --> OpenLoopPositionEstimator
   joint driven by it needs `BB.Sensor.OpenLoopPositionEstimator` for anything to
   know where it is.
 
+- **Outputs** (`lib/bb/servo/pca9685/outputs.ex`) - Turns outputs fully off over a
+  `Circuits.I2C` connection of its own, and drives the OE pin high with
+  `Circuits.GPIO`. Used by both `disarm/1` callbacks and by `Command.Stop`.
+
+### Safety
+
+The controller and every actuator register with `BB.Safety`, and each
+`disarm/1` has to make the hardware safe without any process alive:
+
+- **Controller** registers `robot`, `name`, `bus`, `address` and `oe_pin`, and
+  registers again whenever `handle_options/2` reopens the device. `disarm/1`
+  calls the live controller (`:disarm`, bounded at 1s), which sets the
+  ALL_LED_OFF_H full-OFF bit over I2C and drives OE high through the device that
+  holds the pin. If the call fails, `disarm/1` makes the same I2C write from the
+  registered opts and requests the OE pin itself, already high.
+- **Actuator** asks the controller for its `bus` and `address` (`:i2c_device`) in
+  `init/1`, and registers them with `robot`, `controller` and `channel` before the
+  first pulse goes out. `disarm/1` calls the live controller
+  (`{:channel_off, channel}`) and falls back to setting that channel's
+  LEDn_OFF_H full-OFF bit directly.
+- `:ok` means the chip acknowledged the write, and OE went high if configured.
+  Anything else is a `BB.Error.Hardware.BusError` or
+  `BB.Error.Hardware.OutputDisableFailed`, and the robot latches `:error`.
+- `Outputs` bypasses `PCA9685.Device` on purpose. The device's writes are
+  casts that drop I2C errors, its guards cap counts at 4095 so it can't set the
+  full-OFF bit, and `pulse_width/3` rejects `0`. Never turn a channel off by
+  writing equal ON and OFF counts: the datasheet says they must never match.
+- The limits (an unreachable bus, digital servos that hold position, a released
+  OE line, a board left behind by an address change) are listed in the
+  controller's moduledoc. Keep that list and the code in step.
+
 ### BB Framework Integration
 
 The library uses BB's:
@@ -141,12 +172,17 @@ end
 
 ### Testing
 
-Tests use Mimic to mock `BB`, `BB.Process`, `BB.Robot`, `PCA9685`, and `PCA9685.Device`. Test support modules are in `test/support/`.
+Tests use Mimic to mock `BB`, `BB.Process`, `BB.Robot`, `BB.Safety`, `PCA9685`, `PCA9685.Device`, `Circuits.I2C` and `Circuits.GPIO`. Test support modules are in `test/support/`.
+
+`disarm/1` is tested with no controller running: `TestRobot` has no registry, so
+the live call fails the way it does after a crash, and the tests assert the
+I2C and GPIO calls that turn the outputs off.
 
 ## Dependencies
 
 - `bb` - The Beam Bots robotics framework
 - `pca9685` - Low-level PCA9685 PWM controller driver
+- `circuits_i2c`, `circuits_gpio` - Used directly by the disarm path (see Safety)
 
 ### Message Flow
 

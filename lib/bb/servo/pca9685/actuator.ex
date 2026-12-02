@@ -80,40 +80,51 @@ defmodule BB.Servo.PCA9685.Actuator do
   alias BB.Message
   alias BB.Message.Actuator.Command
   alias BB.Process, as: BBProcess
+  alias BB.Servo.PCA9685.Outputs
+
+  @live_call_timeout 1_000
 
   @doc """
-  Disable the servo by setting pulse width to 0.
+  Turn this servo's channel fully off, stopping its pulse train.
 
-  Called by `BB.Safety.Controller` when the robot is disarmed or crashes.
-  It needs no actuator state - the robot module, controller name, and channel
-  come from the opts provided during registration - but the write is still routed
-  through the controller, so it requires the controller process to be alive. If the
-  controller is unreachable the call exits and the disarm fails, driving the robot
-  into the `:error` state.
+  Called by `BB.Safety.Controller` when the robot is disarmed or crashes, with
+  the opts registered in `init/1`: the robot, the controller's name, the
+  channel, and the bus and address the controller was driving when this
+  actuator started.
+
+  A live controller does the write itself, at its current bus and address. If
+  it is dead, doesn't answer within #{@live_call_timeout}ms, or fails, the
+  channel is turned off over a fresh I2C connection opened from the registered
+  opts.
+
+  Returns `:ok` only when the chip acknowledged the write; otherwise a
+  `BB.Error.Hardware.BusError`, and the robot goes to `:error`. The controller's
+  own `disarm/1` turns every channel off as well - see
+  `BB.Servo.PCA9685.Controller` for what that covers and its limits.
   """
   @impl BB.Actuator
   def disarm(opts) do
-    robot = Keyword.fetch!(opts, :robot)
-    controller = Keyword.fetch!(opts, :controller)
     channel = Keyword.fetch!(opts, :channel)
 
-    case BBProcess.call(robot, controller, {:pulse_width, channel, 0}) do
-      :ok -> :ok
-      {:ok, _} -> :ok
-      {:error, reason} -> {:error, reason}
+    case call_live(Keyword.fetch!(opts, :robot), Keyword.fetch!(opts, :controller), channel) do
+      :ok ->
+        :ok
+
+      _unreachable_or_failed ->
+        Outputs.turn_off_channel(
+          Keyword.fetch!(opts, :bus),
+          Keyword.fetch!(opts, :address),
+          channel
+        )
     end
   end
 
   @impl BB.Actuator
   def init(opts) do
     with {:ok, state} <- build_state(opts),
+         {:ok, i2c_device} <- BBProcess.call(state.bb.robot, state.controller, :i2c_device),
+         :ok <- register_for_disarm(state, i2c_device),
          :ok <- set_initial_position(state) do
-      BB.Safety.register(__MODULE__,
-        robot: state.bb.robot,
-        path: state.bb.path,
-        opts: [robot: state.bb.robot, controller: state.controller, channel: state.channel]
-      )
-
       {:ok, state}
     else
       {:error, reason} -> {:stop, reason}
@@ -220,14 +231,12 @@ defmodule BB.Servo.PCA9685.Actuator do
 
   # `Stop` means cease travelling and become passive — the counterpart to `Hold`,
   # which maintains position. Cutting the pulse train leaves an RC servo unpowered
-  # and free to backdrive, which is exactly that. Same primitive `disarm/1` uses,
-  # scoped to this channel rather than the whole board.
+  # and free to backdrive, which is exactly that. Same primitive `disarm/1` uses.
   #
   # This is not the safety path: making hardware safe is `disarm/1`.
   def handle_command(%Message{payload: %Command.Stop{}}, state) do
-    case BBProcess.call(state.bb.robot, state.controller, {:pulse_width, state.channel, 0}) do
+    case BBProcess.call(state.bb.robot, state.controller, {:channel_off, state.channel}) do
       :ok -> {:noreply, state}
-      {:ok, _} -> {:noreply, state}
       {:error, reason} -> {:stop, reason, state}
     end
   end
@@ -286,5 +295,25 @@ defmodule BB.Servo.PCA9685.Actuator do
   defp motor_angle_to_pulse(motor_angle, state) do
     normalised = (motor_angle - state.motor_profile.motor_lower) / state.motor_range
     round(state.min_pulse + normalised * state.pulse_range)
+  end
+
+  # Everything `disarm/1` needs to reach the chip without the controller, so
+  # registered before the first pulse goes out.
+  defp register_for_disarm(state, i2c_device) do
+    BB.Safety.register(__MODULE__,
+      robot: state.bb.robot,
+      path: state.bb.path,
+      opts:
+        [robot: state.bb.robot, controller: state.controller, channel: state.channel] ++
+          i2c_device
+    )
+  end
+
+  # A robot that has stopped has no registry left to look the controller up in,
+  # which raises rather than exits. Either way the hardware is reached directly.
+  defp call_live(robot, controller, channel) do
+    BBProcess.call(robot, controller, {:channel_off, channel}, @live_call_timeout)
+  catch
+    _kind, _reason -> :unreachable
   end
 end
