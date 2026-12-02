@@ -81,7 +81,6 @@ defmodule BB.Servo.PCA9685.Controller do
   - While the controller is alive but stuck, its device still holds the OE
     pin, so the direct request fails and the robot goes to `:error`, even when
     the I2C write succeeded.
-
   - `PCA9685.Device` drives OE low as it opens, so a disarmed robot's outputs
     are enabled for a moment before the controller disables them. Every
     channel has just been reset by the device's initialisation at that point.
@@ -91,6 +90,23 @@ defmodule BB.Servo.PCA9685.Controller do
   switching. That is best effort, and a failure is logged rather than blocking
   the switch, unless the old board shares the OE pin (see above). Disarm covers
   the hardware the controller is driving now.
+
+  ### Without an OE pin
+
+  Every safe state is then reached over I2C: disarming, turning off a board
+  the controller is leaving, and resetting the chip when it is opened. Safety
+  depends on the bus working. If the bus is faulty - a broken wire, or a bus
+  stuck low - while the board still has power, nothing in software can stop
+  the outputs. The robot goes to `:error`, but the servos keep their last
+  pulses.
+
+  A bus or address change also goes ahead when the old board can't be reached.
+  It is logged as a warning, and the old board may keep driving its last
+  outputs.
+
+  For anything that could hurt itself or someone nearby, wire the OE pin, which
+  works without the bus, and fit a way to cut servo power. Without OE, cutting
+  power is the only protection against a bus fault.
   """
   use BB.Controller,
     options_schema: [

@@ -102,6 +102,13 @@ The controller and every actuator register with `BB.Safety`, and each
   casts that drop I2C errors, its guards cap counts at 4095 so it can't set the
   full-OFF bit, and `pulse_width/3` rejects `0`. Never turn a channel off by
   writing equal ON and OFF counts: the datasheet says they must never match.
+- **Without an OE pin, every safe state depends on the I2C bus.** Disarm, the
+  old-board shutdown on a switch and the reset on open all go over I2C, so a
+  faulty bus on a powered board leaves the servos on their last pulses with the
+  robot in `:error`. A switch away from an unreachable board still goes ahead,
+  with a warning. This is a deliberate choice for a hobbyist board, not a gap
+  to close by refusing the switch. The docs recommend wiring OE, and a way to
+  cut servo power, for anything that could hurt someone.
 - The limits (an unreachable bus, digital servos that hold position, a released
   OE line, a stuck controller holding the OE pin) are listed in the
   controller's moduledoc. Keep that list and the code in step.

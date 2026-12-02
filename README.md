@@ -334,6 +334,19 @@ leaves `:armed`. Servos on that board stay limp from start-up until the first
 arm. Without an `oe_pin`, outputs are live as soon as the board is opened, as
 before.
 
+### Without an OE pin
+
+Every safe state is then reached over I2C: disarming, turning off a board the
+controller is leaving, and resetting the chip when it is opened. If the bus is
+faulty (a broken wire, or a bus stuck low) while the board has power, nothing
+in software can stop the outputs. The robot goes to `:error`, but the servos
+keep their last pulses. A bus or address change also goes ahead when the old
+board can't be reached, with a warning, and the old board may keep driving.
+
+For anything that could hurt itself or someone nearby, wire the OE pin and fit
+a way to cut servo power. Without OE, cutting power is the only protection
+against a bus fault.
+
 ## Documentation
 
 Full documentation is available at [HexDocs](https://hexdocs.pm/bb_servo_pca9685).
