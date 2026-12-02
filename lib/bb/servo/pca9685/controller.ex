@@ -99,12 +99,14 @@ defmodule BB.Servo.PCA9685.Controller do
   @impl BB.Controller
   def init(opts) do
     bb = Keyword.fetch!(opts, :bb)
+    device_opts = device_opts(opts)
 
-    case start_device(opts) do
+    case PCA9685.acquire(device_opts) do
       {:ok, device} ->
         state = %{
           bb: bb,
           device: device,
+          device_opts: device_opts,
           oe_pin: opts[:oe_pin],
           name: bb.name
         }
@@ -122,16 +124,41 @@ defmodule BB.Servo.PCA9685.Controller do
     end
   end
 
-  defp start_device(opts) do
-    device_opts =
-      [
-        bus: Keyword.fetch!(opts, :bus),
-        address: Keyword.fetch!(opts, :address),
-        pwm_freq: Keyword.get(opts, :pwm_freq, 50)
-      ]
-      |> maybe_add_oe_pin(opts[:oe_pin])
+  @doc """
+  Reopen the PCA9685 when a parameter changes the bus, address, PWM frequency or
+  OE pin.
 
-    PCA9685.acquire(device_opts)
+  Opening the device initialises the chip, so every channel stops pulsing until
+  its actuator is next commanded. If the new device can't be opened the
+  controller stops.
+  """
+  @impl BB.Controller
+  def handle_options(new_opts, %{device_opts: device_opts} = state) do
+    case device_opts(new_opts) do
+      ^device_opts -> {:ok, state}
+      new_device_opts -> reopen_device(new_device_opts, new_opts[:oe_pin], state)
+    end
+  end
+
+  defp reopen_device(device_opts, oe_pin, state) do
+    PCA9685.release(state.device)
+
+    case PCA9685.acquire(device_opts) do
+      {:ok, device} ->
+        {:ok, %{state | device: device, device_opts: device_opts, oe_pin: oe_pin}}
+
+      {:error, reason} ->
+        {:stop, reason}
+    end
+  end
+
+  defp device_opts(opts) do
+    [
+      bus: Keyword.fetch!(opts, :bus),
+      address: Keyword.fetch!(opts, :address),
+      pwm_freq: Keyword.get(opts, :pwm_freq, 50)
+    ]
+    |> maybe_add_oe_pin(opts[:oe_pin])
   end
 
   defp maybe_add_oe_pin(opts, nil), do: opts
@@ -163,7 +190,9 @@ defmodule BB.Servo.PCA9685.Controller do
 
   @impl BB.Controller
   def terminate(_reason, state) do
-    PCA9685.release(state.device)
+    # A failed reopen in `handle_options/2` stops the controller with the
+    # device it has already released still in its state.
+    if Process.alive?(state.device), do: PCA9685.release(state.device)
     :ok
   end
 end
