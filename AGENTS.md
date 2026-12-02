@@ -93,9 +93,9 @@ BB.Actuator.set_position(MyRobot, :pan_servo, 0.5, delivery: :direct)
 ### Integration Pattern
 
 `mix igniter.install bb_servo_pca9685` adds the controller and a parameter group
-named after it (`--name`, default `pca9685`), and writes the bus to
-`config/config.exs`. Documentation should start from that output rather than a
-controller with literal options.
+named after it (`--name`, default `pca9685`), and writes the bus and address
+(`--bus`, `--address`) to `config/config.exs`. Documentation should start from
+that output rather than a controller with literal options.
 
 ```elixir
 defmodule MyRobot.Robot do

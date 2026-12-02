@@ -166,7 +166,7 @@ The `bb_servo_pca9685` installer:
 - adds a `:pca9685` controller to your robot module
 - adds a `[:config, :pca9685]` parameter group holding the controller's I2C bus
   and address
-- writes the bus to `config/config.exs`
+- writes the bus and address to `config/config.exs`
 - prints an example joint
 
 Your robot module now contains:
@@ -194,7 +194,7 @@ And `config/config.exs` contains:
 
 ```elixir
 import Config
-config :my_robot, MyRobot.Robot, params: [config: [pca9685: [bus: "i2c-1"]]]
+config :my_robot, MyRobot.Robot, params: [config: [pca9685: [bus: "i2c-1", address: 0x40]]]
 ```
 
 The bus defaults to `i2c-1`. If `ls /dev/i2c*` showed your board on a different
@@ -205,8 +205,13 @@ mix igniter.install bb_servo_pca9685 --bus i2c-0
 ```
 
 The address defaults to `0x40`, which is right for a board with no address
-jumpers set. [Basic Usage](2-basic-usage.md) shows how to change either
-setting later.
+jumpers set. If you've set jumpers, pass the address too:
+
+```bash
+mix igniter.install bb_servo_pca9685 --address 0x41
+```
+
+[Basic Usage](2-basic-usage.md) shows how to change either setting later.
 
 ## Verify Your Setup
 

@@ -32,9 +32,17 @@ mix igniter.install bb_servo_pca9685
 
 This adds the dependency and formatter configuration, and adds a `:pca9685`
 controller to your robot. The controller takes its I2C bus and address from a
-`[:config, :pca9685]` parameter group. The installer writes the bus to
-`config/config.exs`; pass `--bus` if your board isn't on `i2c-1`. It also prints
-an example joint.
+`[:config, :pca9685]` parameter group. The installer writes the bus and address
+to `config/config.exs`; pass `--bus` if your board isn't on `i2c-1`, and
+`--address` if its address jumpers move it off `0x40`. It also prints an example
+joint.
+
+For a second board, run the installer again with another controller name and
+the board's address:
+
+```bash
+mix igniter.install bb_servo_pca9685 --name pca9685_b --address 0x41
+```
 
 Or add `bb_servo_pca9685` to your list of dependencies in `mix.exs` by hand:
 
