@@ -6,6 +6,17 @@ defmodule BB.Servo.PCA9685.ControllerTest do
   use ExUnit.Case, async: true
   use Mimic
 
+  import ExUnit.CaptureLog
+
+  setup :verify_on_exit!
+
+  # `init/1` registers with `BB.Safety`, which needs the robot's safety
+  # controller running - and there is no robot here.
+  setup do
+    stub(BB.Safety, :register, fn _module, _opts -> :ok end)
+    :ok
+  end
+
   alias BB.Error.Hardware.BusError
   alias BB.Error.Hardware.NoOutputEnablePin
   alias BB.Error.Hardware.OutputDisableFailed
@@ -29,6 +40,16 @@ defmodule BB.Servo.PCA9685.ControllerTest do
   end
 
   @controller_name :test_pca9685
+
+  # Every step is sent before the call under test returns, so the mailbox
+  # already holds them all, in order.
+  defp steps_received do
+    receive do
+      {:step, step} -> [step | steps_received()]
+    after
+      0 -> []
+    end
+  end
 
   # The context `BB.Controller.Server` passes: the robot and the path, and no
   # name - the controller's name is the last element of its path.
@@ -238,8 +259,91 @@ defmodule BB.Servo.PCA9685.ControllerTest do
   describe "handle_options/2" do
     setup do
       stub_pca9685_success()
+      stub(Circuits.I2C, :open, fn _bus -> {:ok, :bus} end)
+      stub(Circuits.I2C, :write, fn :bus, _address, _data -> :ok end)
+      stub(Circuits.I2C, :close, fn :bus -> :ok end)
       {:ok, state} = Controller.init(default_opts())
       {:ok, state: state}
+    end
+
+    test "makes the old board safe before opening the new one" do
+      {:ok, state} = Controller.init(Keyword.put(default_opts(), :oe_pin, 17))
+      old_device = state.device
+      test_pid = self()
+
+      expect(Circuits.I2C, :write, fn :bus, 0x40, <<0xFD, 0x10>> ->
+        send(test_pid, {:step, :old_board_off})
+        :ok
+      end)
+
+      expect(PCA9685.Device, :output_disable, fn ^old_device ->
+        send(test_pid, {:step, :old_oe_high})
+        :ok
+      end)
+
+      expect(PCA9685, :release, fn ^old_device ->
+        send(test_pid, {:step, :old_device_released})
+        :ok
+      end)
+
+      expect(PCA9685, :acquire, fn opts ->
+        send(test_pid, {:step, {:acquired, opts[:address]}})
+        {:ok, self()}
+      end)
+
+      new_opts = default_opts() |> Keyword.put(:oe_pin, 17) |> Keyword.put(:address, 0x41)
+
+      assert {:ok, _state} = Controller.handle_options(new_opts, state)
+
+      assert steps_received() == [
+               :old_board_off,
+               :old_oe_high,
+               :old_device_released,
+               {:acquired, 0x41}
+             ]
+    end
+
+    test "makes the old board safe when only the OE pin changes" do
+      {:ok, state} = Controller.init(Keyword.put(default_opts(), :oe_pin, 17))
+      old_device = state.device
+
+      expect(Circuits.I2C, :write, fn :bus, 0x40, <<0xFD, 0x10>> -> :ok end)
+      expect(PCA9685.Device, :output_disable, fn ^old_device -> :ok end)
+
+      new_opts = Keyword.put(default_opts(), :oe_pin, 18)
+
+      assert {:ok, new_state} = Controller.handle_options(new_opts, state)
+      assert new_state.oe_pin == 18
+    end
+
+    test "logs an old board it can't reach, and still switches", %{state: state} do
+      expect(Circuits.I2C, :open, fn "i2c-1" -> {:error, :enoent} end)
+
+      new_opts = Keyword.put(default_opts(), :address, 0x41)
+
+      {result, log} = with_log(fn -> Controller.handle_options(new_opts, state) end)
+
+      assert {:ok, new_state} = result
+      assert new_state.device_opts[:address] == 0x41
+      assert log =~ "i2c-1"
+      assert log =~ "0x40"
+      assert log =~ ":enoent"
+    end
+
+    test "leaves the board alone when only the PWM frequency changes", %{state: state} do
+      reject(Circuits.I2C, :open, 1)
+      reject(PCA9685.Device, :output_disable, 1)
+      test_pid = self()
+
+      expect(PCA9685, :acquire, fn opts ->
+        send(test_pid, {:acquired, opts[:pwm_freq]})
+        {:ok, self()}
+      end)
+
+      new_opts = Keyword.put(default_opts(), :pwm_freq, 60)
+
+      assert {:ok, _state} = Controller.handle_options(new_opts, state)
+      assert_received {:acquired, 60}
     end
 
     test "keeps the device when the device options are unchanged", %{state: state} do

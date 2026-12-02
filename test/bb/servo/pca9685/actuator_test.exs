@@ -6,6 +6,8 @@ defmodule BB.Servo.PCA9685.ActuatorTest do
   use ExUnit.Case, async: true
   use Mimic
 
+  setup :verify_on_exit!
+
   alias BB.Actuator.MotorProfile
   alias BB.Error.Hardware.BusError
   alias BB.Error.Invalid.JointConfig, as: JointConfigError

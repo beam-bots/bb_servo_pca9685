@@ -67,7 +67,10 @@ The controller and every actuator register with `BB.Safety`, and each
 `disarm/1` has to make the hardware safe without any process alive:
 
 - **Controller** registers `robot`, `name`, `bus`, `address` and `oe_pin`, and
-  registers again whenever `handle_options/2` reopens the device. `disarm/1`
+  registers again whenever `handle_options/2` reopens the device. Before a
+  reopen that changes the bus, address or OE pin, it sets the old board's
+  full-OFF bit and drives the old OE pin high. That is best effort: a failure is
+  logged and the switch goes ahead. `disarm/1`
   calls the live controller (`:disarm`, bounded at 1s), which sets the
   ALL_LED_OFF_H full-OFF bit over I2C and drives OE high through the device that
   holds the pin. If the call fails, `disarm/1` makes the same I2C write from the
@@ -85,7 +88,7 @@ The controller and every actuator register with `BB.Safety`, and each
   full-OFF bit, and `pulse_width/3` rejects `0`. Never turn a channel off by
   writing equal ON and OFF counts: the datasheet says they must never match.
 - The limits (an unreachable bus, digital servos that hold position, a released
-  OE line, a board left behind by an address change) are listed in the
+  OE line, a stuck controller holding the OE pin) are listed in the
   controller's moduledoc. Keep that list and the code in step.
 
 ### BB Framework Integration

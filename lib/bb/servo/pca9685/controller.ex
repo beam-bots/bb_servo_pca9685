@@ -60,9 +60,11 @@ defmodule BB.Servo.PCA9685.Controller do
   - While the controller is alive but stuck, its device still holds the OE
     pin, so the direct request fails and the robot goes to `:error`, even when
     the I2C write succeeded.
-  - When a parameter change moves the controller to another bus or address, the
-    board it leaves keeps its last outputs. Disarm covers the board the
-    controller is driving now.
+
+  When a parameter change moves the controller to another bus, address or OE
+  pin, `handle_options/2` makes the hardware it is leaving safe before
+  switching. That is best effort, and a failure is logged rather than blocking
+  the switch. Disarm covers the hardware the controller is driving now.
   """
   use BB.Controller,
     options_schema: [
@@ -92,6 +94,8 @@ defmodule BB.Servo.PCA9685.Controller do
   alias BB.Error.Hardware.OutputDisableFailed
   alias BB.Process, as: BBProcess
   alias BB.Servo.PCA9685.Outputs
+
+  require Logger
 
   @live_call_timeout 1_000
 
@@ -156,6 +160,14 @@ defmodule BB.Servo.PCA9685.Controller do
   Reopen the PCA9685 when a parameter changes the bus, address, PWM frequency or
   OE pin.
 
+  When the bus, address or OE pin changes, the hardware being left is made safe
+  first: the old board's ALL_LED full-OFF bit is set and the old OE pin, if
+  there was one, is driven high. The old board may never have been reachable
+  (a wrong address is a common reason to change it), so this is best effort: a
+  failure is logged as a warning naming the old bus and address, and the switch
+  goes ahead. A change to the PWM frequency alone doesn't touch the old outputs,
+  because the board stays the same.
+
   Opening the device initialises the chip, so every channel stops pulsing until
   its actuator is next commanded. If the new device can't be opened the
   controller stops.
@@ -169,6 +181,8 @@ defmodule BB.Servo.PCA9685.Controller do
   end
 
   defp reopen_device(device_opts, oe_pin, state) do
+    if leaves_hardware?(state.device_opts, device_opts), do: make_old_hardware_safe(state)
+
     PCA9685.release(state.device)
 
     case PCA9685.acquire(device_opts) do
@@ -288,4 +302,31 @@ defmodule BB.Servo.PCA9685.Controller do
   defp disable_directly(oe_pin, controller), do: Outputs.disable(oe_pin, controller)
 
   defp first_error(results), do: Enum.find(results, :ok, &match?({:error, _}, &1))
+
+  defp leaves_hardware?(old_device_opts, new_device_opts) do
+    hardware_keys = [:bus, :address, :oe_pin]
+    Keyword.take(old_device_opts, hardware_keys) != Keyword.take(new_device_opts, hardware_keys)
+  end
+
+  # Runs while the old device is still open, so its OE pin is driven high
+  # through the device that holds it. Releasing the device afterwards drives it
+  # high again and frees the line.
+  defp make_old_hardware_safe(state) do
+    [
+      Outputs.turn_off_all(state.device_opts[:bus], state.device_opts[:address]),
+      disable_through_device(state)
+    ]
+    |> Enum.each(&warn_if_unsafe(&1, state))
+  end
+
+  defp warn_if_unsafe(:ok, _state), do: :ok
+
+  defp warn_if_unsafe({:error, error}, state) do
+    Logger.warning(
+      "PCA9685 controller #{inspect(state.name)} is leaving the board on " <>
+        "#{state.device_opts[:bus]} at address " <>
+        "0x#{Integer.to_string(state.device_opts[:address], 16)} without making it safe: " <>
+        Exception.message(error)
+    )
+  end
 end
