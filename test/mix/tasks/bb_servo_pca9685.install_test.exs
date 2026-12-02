@@ -67,7 +67,7 @@ defmodule Mix.Tasks.BbServoPca9685.InstallTest do
       |> Igniter.compose_task("bb_servo_pca9685.install")
       |> assert_creates("config/config.exs", """
       import Config
-      config :test, Test.Robot, params: [config: [pca9685: [bus: "i2c-1"]]]
+      config :test, Test.Robot, params: [config: [pca9685: [bus: "i2c-1", address: 0x40]]]
       """)
     end
 
@@ -76,8 +76,57 @@ defmodule Mix.Tasks.BbServoPca9685.InstallTest do
       |> Igniter.compose_task("bb_servo_pca9685.install", ["--bus", "i2c-2"])
       |> assert_creates("config/config.exs", """
       import Config
-      config :test, Test.Robot, params: [config: [pca9685: [bus: "i2c-2"]]]
+      config :test, Test.Robot, params: [config: [pca9685: [bus: "i2c-2", address: 0x40]]]
       """)
+    end
+
+    test "writes a hexadecimal --address option" do
+      project_with_robot()
+      |> Igniter.compose_task("bb_servo_pca9685.install", ["--address", "0x41"])
+      |> assert_creates("config/config.exs", """
+      import Config
+      config :test, Test.Robot, params: [config: [pca9685: [bus: "i2c-1", address: 0x41]]]
+      """)
+    end
+
+    test "accepts a decimal --address option" do
+      project_with_robot()
+      |> Igniter.compose_task("bb_servo_pca9685.install", ["--address", "65"])
+      |> assert_creates("config/config.exs", """
+      import Config
+      config :test, Test.Robot, params: [config: [pca9685: [bus: "i2c-1", address: 0x41]]]
+      """)
+    end
+
+    test "gives a second board its own address" do
+      project_with_robot()
+      |> Igniter.compose_task("bb_servo_pca9685.install")
+      |> apply_igniter!()
+      |> Igniter.compose_task("bb_servo_pca9685.install", [
+        "--name",
+        "pca9685_b",
+        "--address",
+        "0x41"
+      ])
+      |> assert_has_patch("config/config.exs", """
+      + |    config: [pca9685: [bus: "i2c-1", address: 0x40], pca9685_b: [bus: "i2c-1", address: 0x41]]
+      """)
+    end
+
+    for address <- ["0x3F", "0x80", "63", "128"] do
+      test "rejects --address #{address}, which is outside the PCA9685's range" do
+        project_with_robot()
+        |> Igniter.compose_task("bb_servo_pca9685.install", ["--address", unquote(address)])
+        |> assert_has_issue(&String.contains?(&1, "0x40 to 0x7F"))
+      end
+    end
+
+    for address <- ["forty", "0x", "0x4G", "64.0"] do
+      test "rejects --address #{address}, which is not a number" do
+        project_with_robot()
+        |> Igniter.compose_task("bb_servo_pca9685.install", ["--address", unquote(address)])
+        |> assert_has_issue(&String.contains?(&1, "--address"))
+      end
     end
 
     test "leaves the robot's robot_opts/0 child opts untouched" do
@@ -109,7 +158,7 @@ defmodule Mix.Tasks.BbServoPca9685.InstallTest do
     test "compiles without warnings with the printed joint added" do
       igniter =
         project_with_robot()
-        |> Igniter.compose_task("bb_servo_pca9685.install")
+        |> Igniter.compose_task("bb_servo_pca9685.install", ["--address", "0x41"])
 
       %{notices: [notice]} = igniter
 

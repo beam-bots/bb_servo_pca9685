@@ -134,8 +134,8 @@ parameter takes its value from, in order:
 2. a parameter store, if you use one
 3. the robot's startup params
 
-The address has a default of `0x40`. The bus has no default; the installer wrote
-it to `config/config.exs` as a startup param. Your application passes that
+The address has a default of `0x40`. The bus has no default. The installer wrote
+both to `config/config.exs` as startup params, and your application passes that
 configuration to the robot when it starts it.
 
 To change either setting for every start, edit `config/config.exs`. For a board
@@ -453,10 +453,11 @@ actuator name unique without much thought.
 For robots with more than 16 servos, add a second board. First set an address
 jumper on it so the two boards have different addresses (see
 [Getting Started](1-getting-started.md#multiple-pca9685-boards)). Then run the
-installer again with a different controller name:
+installer again with a different controller name and the new board's address.
+With the A0 jumper set, that's `0x41`:
 
 ```bash
-mix igniter.install bb_servo_pca9685 --name pca9685_b
+mix igniter.install bb_servo_pca9685 --name pca9685_b --address 0x41
 ```
 
 This adds a second controller, with its own parameter group named after it:
@@ -491,12 +492,14 @@ This adds a second controller, with its own parameter group named after it:
   end
 ```
 
-The new board's address also defaults to `0x40`. Set its real address in
-`config/config.exs`. With the A0 jumper set, that's `0x41`:
+And it writes the new board's bus and address to `config/config.exs` alongside
+the first board's:
 
 ```elixir
 config :my_robot, MyRobot.Robot,
-  params: [config: [pca9685: [bus: "i2c-1"], pca9685_b: [bus: "i2c-1", address: 0x41]]]
+  params: [
+    config: [pca9685: [bus: "i2c-1", address: 0x40], pca9685_b: [bus: "i2c-1", address: 0x41]]
+  ]
 ```
 
 The `controller:` option picks which board drives each servo:
