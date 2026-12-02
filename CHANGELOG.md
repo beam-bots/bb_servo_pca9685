@@ -11,6 +11,15 @@ See [Conventional Commits](Https://conventionalcommits.org) for commit guideline
 
 <!-- changelog -->
 
+## [v0.11.1](https://github.com/beam-bots/bb_servo_pca9685/compare/v0.11.0...v0.11.1) (2026-12-02)
+
+
+
+
+### Improvements:
+
+* add an `--address` option to the installer (#172) by James Harton
+
 ## [v0.11.0](https://github.com/beam-bots/bb_servo_pca9685/compare/v0.10.0...v0.11.0) (2026-12-02)
 
 
