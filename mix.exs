@@ -82,7 +82,7 @@ defmodule BB.Servo.PCA9685.MixProject do
   # Run "mix help deps" to learn about dependencies.
   defp deps do
     [
-      {:bb, bb_dep("~> 0.35")},
+      {:bb, bb_dep("~> 0.37")},
       {:circuits_gpio, "~> 2.0"},
       {:circuits_i2c, "~> 2.0"},
       {:pca9685, "~> 1.2"},

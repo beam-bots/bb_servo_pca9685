@@ -57,7 +57,7 @@ end
 ## Requirements
 
 - PCA9685 PWM controller connected via I2C
-- BB framework (`~> 0.35`)
+- BB framework (`~> 0.37`)
 
 ## Usage
 
