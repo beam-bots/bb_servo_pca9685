@@ -11,6 +11,15 @@ See [Conventional Commits](Https://conventionalcommits.org) for commit guideline
 
 <!-- changelog -->
 
+## [v0.11.2](https://github.com/beam-bots/bb_servo_pca9685/compare/v0.11.1...v0.11.2) (2026-12-03)
+
+
+
+
+### Bug Fixes:
+
+* turn the PCA9685's outputs off in `disarm/1` without a live controller (#173) by James Harton
+
 ## [v0.11.1](https://github.com/beam-bots/bb_servo_pca9685/compare/v0.11.0...v0.11.1) (2026-12-02)
 
 
