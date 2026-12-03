@@ -10,7 +10,7 @@ defmodule BB.Error.Hardware.NoOutputEnablePin do
   output enable (OE) GPIO pin was configured. Without an OE pin, the controller
   cannot globally enable or disable all servo outputs.
 
-  Individual actuators can still be disabled by setting their pulse width to 0.
+  Disarming doesn't need one: it turns every channel fully off over I2C.
   """
   use BB.Error,
     class: :hardware,

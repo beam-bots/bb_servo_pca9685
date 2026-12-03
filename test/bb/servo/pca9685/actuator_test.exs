@@ -6,7 +6,10 @@ defmodule BB.Servo.PCA9685.ActuatorTest do
   use ExUnit.Case, async: true
   use Mimic
 
+  setup :verify_on_exit!
+
   alias BB.Actuator.MotorProfile
+  alias BB.Error.Hardware.BusError
   alias BB.Error.Invalid.JointConfig, as: JointConfigError
   alias BB.Message
   alias BB.Message.Actuator.Command
@@ -15,6 +18,7 @@ defmodule BB.Servo.PCA9685.ActuatorTest do
   @joint_name :test_joint
   @actuator_name :test_servo
   @controller_name :test_pca9685
+  @i2c_device [bus: "i2c-1", address: 0x40]
 
   defp position_command(position, opts \\ []) do
     message_opts =
@@ -44,7 +48,12 @@ defmodule BB.Servo.PCA9685.ActuatorTest do
 
   defp stub_controller_success do
     stub(BB.Process, :call, fn _robot, _name, _msg, _timeout -> :ok end)
-    stub(BB.Process, :call, fn _robot, _name, _msg -> :ok end)
+
+    stub(BB.Process, :call, fn
+      _robot, _name, :i2c_device -> {:ok, @i2c_device}
+      _robot, _name, _msg -> :ok
+    end)
+
     stub(BB.Safety, :register, fn _module, _opts -> :ok end)
     stub(BB.Actuator, :publish_begin_motion, fn _robot, _path, _opts -> :ok end)
   end
@@ -136,9 +145,13 @@ defmodule BB.Servo.PCA9685.ActuatorTest do
     test "sends initial pulse to controller" do
       test_pid = self()
 
-      expect(BB.Process, :call, fn TestRobot, @controller_name, {:pulse_width, 3, 1500} ->
-        send(test_pid, :initial_pulse_sent)
-        :ok
+      stub(BB.Process, :call, fn
+        TestRobot, @controller_name, :i2c_device ->
+          {:ok, @i2c_device}
+
+        TestRobot, @controller_name, {:pulse_width, 3, 1500} ->
+          send(test_pid, :initial_pulse_sent)
+          :ok
       end)
 
       stub(BB.Safety, :register, fn _module, _opts -> :ok end)
@@ -153,6 +166,83 @@ defmodule BB.Servo.PCA9685.ActuatorTest do
       {:ok, _state} = Actuator.init(opts)
 
       assert_receive :initial_pulse_sent
+    end
+
+    test "stops with the controller's error when the initial pulse can't be written" do
+      error = %BusError{bus: "i2c-1", address: 0x40, operation: :write, reason: :i2c_nak}
+
+      stub(BB.Process, :call, fn
+        TestRobot, @controller_name, :i2c_device -> {:ok, @i2c_device}
+        TestRobot, @controller_name, {:pulse_width, 3, _pulse} -> {:error, error}
+      end)
+
+      stub(BB.Safety, :register, fn _module, _opts -> :ok end)
+
+      opts = [
+        bb: default_bb_context(),
+        channel: 3,
+        controller: @controller_name,
+        motor_profile: motor_profile()
+      ]
+
+      assert {:stop, ^error} = Actuator.init(opts)
+    end
+
+    test "registers for disarm with the controller's bus and address, before the first pulse" do
+      test_pid = self()
+
+      stub(BB.Process, :call, fn
+        TestRobot, @controller_name, :i2c_device ->
+          {:ok, @i2c_device}
+
+        TestRobot, @controller_name, {:pulse_width, 3, _pulse} ->
+          send(test_pid, :initial_pulse_sent)
+          :ok
+      end)
+
+      expect(BB.Safety, :register, fn Actuator, registration ->
+        send(test_pid, {:registered, registration})
+        :ok
+      end)
+
+      opts = [
+        bb: default_bb_context(),
+        channel: 3,
+        controller: @controller_name,
+        motor_profile: motor_profile()
+      ]
+
+      {:ok, _state} = Actuator.init(opts)
+
+      assert_received {:registered, registration}
+      assert_received :initial_pulse_sent
+      assert registration[:path] == [@joint_name, @actuator_name]
+
+      assert Enum.sort(registration[:opts]) ==
+               Enum.sort(
+                 robot: TestRobot,
+                 controller: @controller_name,
+                 channel: 3,
+                 bus: "i2c-1",
+                 address: 0x40
+               )
+    end
+
+    test "exits without registering when the controller can't be reached" do
+      stub(BB.Process, :call, fn TestRobot, @controller_name, :i2c_device ->
+        exit({:noproc, {GenServer, :call, [@controller_name, :i2c_device, 5000]}})
+      end)
+
+      reject(BB.Safety, :register, 2)
+
+      opts = [
+        bb: default_bb_context(),
+        channel: 3,
+        controller: @controller_name,
+        motor_profile: motor_profile()
+      ]
+
+      catch_exit(Actuator.init(opts))
     end
 
     test "uses the motor profile's initial position" do
@@ -249,8 +339,8 @@ defmodule BB.Servo.PCA9685.ActuatorTest do
     test "cuts the pulse train for its own channel", %{state: state} do
       test_pid = self()
 
-      expect(BB.Process, :call, fn TestRobot, @controller_name, {:pulse_width, 0, pulse} ->
-        send(test_pid, {:pulse, pulse})
+      expect(BB.Process, :call, fn TestRobot, @controller_name, {:channel_off, 0} ->
+        send(test_pid, :channel_off)
         :ok
       end)
 
@@ -260,7 +350,18 @@ defmodule BB.Servo.PCA9685.ActuatorTest do
                  state
                )
 
-      assert_receive {:pulse, 0}
+      assert_received :channel_off
+    end
+
+    test "stops the actuator when the channel can't be turned off", %{state: state} do
+      error = %BusError{bus: "i2c-1", address: 0x40, operation: :write, reason: :i2c_nak}
+
+      expect(BB.Process, :call, fn TestRobot, @controller_name, {:channel_off, 0} ->
+        {:error, error}
+      end)
+
+      assert {:stop, ^error, _state} =
+               Actuator.handle_command(%Message{payload: %Command.Stop{}}, state)
     end
   end
 
@@ -344,6 +445,25 @@ defmodule BB.Servo.PCA9685.ActuatorTest do
       assert opts[:expected_arrival] >= before + round(0.5 / 1.0 * 1000)
     end
 
+    test "replies with the controller's error, and publishes nothing, when the pulse can't be written",
+         %{state: state} do
+      error = %BusError{bus: "i2c-1", address: 0x40, operation: :write, reason: :i2c_nak}
+
+      expect(BB.Process, :call, fn TestRobot, @controller_name, {:pulse_width, 0, _pulse} ->
+        {:error, error}
+      end)
+
+      reject(BB.Actuator, :publish_begin_motion, 3)
+
+      {result, log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          Actuator.handle_command(position_command(0.5), state)
+        end)
+
+      assert {:reply, {:error, ^error}, ^state} = result
+      assert log =~ "i2c_nak"
+    end
+
     test "calculates expected arrival based on velocity", %{state: state} do
       test_pid = self()
 
@@ -391,6 +511,77 @@ defmodule BB.Servo.PCA9685.ActuatorTest do
       assert new_state.current_motor_angle == 0.0
 
       assert_receive :called
+    end
+  end
+
+  describe "disarm/1" do
+    # `TestRobot` has no registry, so a real `BB.Process.call/4` can't reach any
+    # controller - the situation after a crash or once the robot has stopped.
+    defp disarm_opts(overrides \\ []) do
+      Keyword.merge(
+        [robot: TestRobot, controller: @controller_name, channel: 5, bus: "i2c-1", address: 0x40],
+        overrides
+      )
+    end
+
+    test "with the controller gone, turns its channel fully off over a fresh I2C connection" do
+      expect(Circuits.I2C, :open, fn "i2c-1" -> {:ok, :bus} end)
+      # LED5_OFF_H (0x09 + 4 * 5) with the full-OFF bit set.
+      expect(Circuits.I2C, :write, fn :bus, 0x40, <<0x1D, 0x10>> -> :ok end)
+      expect(Circuits.I2C, :close, fn :bus -> :ok end)
+
+      assert :ok = Actuator.disarm(disarm_opts())
+    end
+
+    test "with the controller gone, reports a bus it can't open" do
+      expect(Circuits.I2C, :open, fn "i2c-1" -> {:error, :enoent} end)
+      reject(Circuits.I2C, :write, 3)
+
+      assert {:error, %BusError{bus: "i2c-1", address: 0x40, operation: :open, reason: :enoent}} =
+               Actuator.disarm(disarm_opts())
+    end
+
+    test "with the controller gone, reports a write the chip doesn't acknowledge" do
+      expect(Circuits.I2C, :open, fn "i2c-1" -> {:ok, :bus} end)
+      expect(Circuits.I2C, :write, fn :bus, 0x40, _data -> {:error, :i2c_nak} end)
+      expect(Circuits.I2C, :close, fn :bus -> :ok end)
+
+      assert {:error, %BusError{operation: :write, reason: :i2c_nak}} =
+               Actuator.disarm(disarm_opts())
+    end
+
+    test "asks a live controller to turn the channel off" do
+      expect(BB.Process, :call, fn TestRobot, @controller_name, {:channel_off, 5}, _timeout ->
+        :ok
+      end)
+
+      reject(Circuits.I2C, :open, 1)
+
+      assert :ok = Actuator.disarm(disarm_opts())
+    end
+
+    test "falls back to the hardware when a live controller doesn't answer" do
+      expect(BB.Process, :call, fn TestRobot, @controller_name, {:channel_off, 5}, timeout ->
+        exit({:timeout, {GenServer, :call, [@controller_name, {:channel_off, 5}, timeout]}})
+      end)
+
+      expect(Circuits.I2C, :open, fn "i2c-1" -> {:ok, :bus} end)
+      expect(Circuits.I2C, :write, fn :bus, 0x40, <<0x1D, 0x10>> -> :ok end)
+      expect(Circuits.I2C, :close, fn :bus -> :ok end)
+
+      assert :ok = Actuator.disarm(disarm_opts())
+    end
+
+    test "falls back to the hardware when a live controller's write fails" do
+      expect(BB.Process, :call, fn TestRobot, @controller_name, {:channel_off, 5}, _timeout ->
+        {:error, %BusError{bus: "i2c-1", address: 0x40, operation: :write, reason: :i2c_nak}}
+      end)
+
+      expect(Circuits.I2C, :open, fn "i2c-1" -> {:ok, :bus} end)
+      expect(Circuits.I2C, :write, fn :bus, 0x40, <<0x1D, 0x10>> -> :ok end)
+      expect(Circuits.I2C, :close, fn :bus -> :ok end)
+
+      assert :ok = Actuator.disarm(disarm_opts())
     end
   end
 end

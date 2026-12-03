@@ -192,7 +192,7 @@ Define one controller per physical PCA9685 device.
 | `bus` | string | required | I2C bus name (e.g. "i2c-1") |
 | `address` | integer | required | I2C address of the PCA9685 (e.g. `0x40`) |
 | `pwm_freq` | integer | 50 | PWM frequency in Hz |
-| `oe_pin` | integer | nil | Optional output-enable GPIO pin |
+| `oe_pin` | integer | nil | Optional output-enable GPIO pin. When set, it is the hardware arm gate: outputs are enabled only while the robot is armed |
 
 ### Actuator
 
@@ -306,6 +306,46 @@ When a position command is processed:
    - `expected_arrival` - when it should arrive (monotonic milliseconds)
    - `command_id` - correlation ID (if provided)
    - `command_type` - `:position`
+
+### Disarming
+
+Disarming the robot, or a crash, stops every servo's pulse train. The
+controller sets the PCA9685's ALL_LED full-OFF bit and drives the OE pin high if
+you've wired one. Each actuator also sets the full-OFF bit on its own channel.
+
+Neither needs the controller process to be alive. A live controller does the
+writes itself. If it has crashed, doesn't answer within a second, or the robot
+has stopped, `disarm/1` opens the I2C bus from the options it registered and
+writes to the chip directly. A disarm reports success only when the chip
+acknowledged the write, and the OE pin went high if one is configured.
+Otherwise the robot goes to `:error`, which means the outputs may still be
+live.
+
+Disarming does not cut servo power. Most RC servos go limp when their pulse
+train stops, but some digital servos hold their last position. The remaining
+limits are listed under *Safety* in `BB.Servo.PCA9685.Controller`.
+
+### The OE pin as the arm gate
+
+With an `oe_pin` wired, outputs are enabled only while the robot is armed. The
+controller opens the board with them disabled unless the robot is already
+armed, enables them when it is armed, and disables them again when it leaves
+`:armed`. Servos on that board stay limp from start-up until the first
+arm. Without an `oe_pin`, outputs are live as soon as the board is opened, as
+before.
+
+### Without an OE pin
+
+Every safe state is then reached over I2C: disarming, turning off a board the
+controller is leaving, and resetting the chip when it is opened. If the bus is
+faulty (a broken wire, or a bus stuck low) while the board has power, nothing
+in software can stop the outputs. The robot goes to `:error`, but the servos
+keep their last pulses. A bus or address change also goes ahead when the old
+board can't be reached, with a warning, and the old board may keep driving.
+
+For anything that could hurt itself or someone nearby, wire the OE pin and fit
+a way to cut servo power. Without OE, cutting power is the only protection
+against a bus fault.
 
 ## Documentation
 
