@@ -11,6 +11,15 @@ See [Conventional Commits](Https://conventionalcommits.org) for commit guideline
 
 <!-- changelog -->
 
+## [v0.11.3](https://github.com/beam-bots/bb_servo_pca9685/compare/v0.11.2...v0.11.3) (2026-12-09)
+
+
+
+
+### Bug Fixes:
+
+* require bb 0.37 for the dead-controller disarm (#175) by James Harton
+
 ## [v0.11.2](https://github.com/beam-bots/bb_servo_pca9685/compare/v0.11.1...v0.11.2) (2026-12-03)
 
 

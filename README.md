@@ -49,7 +49,7 @@ Or add `bb_servo_pca9685` to your list of dependencies in `mix.exs` by hand:
 ```elixir
 def deps do
   [
-    {:bb_servo_pca9685, "~> 0.11.2"}
+    {:bb_servo_pca9685, "~> 0.11.3"}
   ]
 end
 ```
