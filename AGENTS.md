@@ -52,6 +52,12 @@ Actuator (GenServer) --publishes--> BeginMotion --> OpenLoopPositionEstimator
   Both arrive at `handle_command/2`; `BB.Actuator.Server` checks arm state and applies
   the joint's transmission before the driver sees them.
 
+  `Command.Stop` turns the channel off (`{:channel_off, channel}`). It is not
+  the safety path; `disarm/1` is. When the controller answers a position or
+  stop write with a `BusError`, `handle_command/2` replies `{:error, error}`
+  rather than `{:stop, ...}`, which reaches nobody: bb hands the error to a
+  `:pubsub` caller, and to a `:direct` caller that set `reply_on_reject?`.
+
   The driver writes PWM and reads nothing back, so it declares no
   `c:BB.Actuator.capabilities/1` - the default `[]` is the honest answer, and a
   joint driven by it needs `BB.Sensor.OpenLoopPositionEstimator` for anything to
@@ -145,9 +151,19 @@ Send commands using the `BB.Actuator` module:
 :ok = BB.Actuator.set_position(MyRobot, :pan_servo, 0.5)
 :ok = BB.Actuator.set_position(MyRobot, [:base, :pan, :pan_servo], 0.5)
 
-# Fire-and-forget for time-critical control. Always returns `:ok`, so a refusal
-# reaches only the log and telemetry.
+# Fire-and-forget for time-critical control. Always returns `:ok`; with
+# `reply_on_reject?: true` a refusal is sent back as
+# `{:bb, :command_rejected, :pan_servo, ref, error}`.
 BB.Actuator.set_position(MyRobot, :pan_servo, 0.5, delivery: :direct)
+
+ref = make_ref()
+
+:ok =
+  BB.Actuator.set_position(MyRobot, :pan_servo, 0.5,
+    delivery: :direct,
+    command_id: ref,
+    reply_on_reject?: true
+  )
 ```
 
 ### Integration Pattern
@@ -209,6 +225,10 @@ the old-board shutdown in `handle_options/2`) are tested against
 with no controller running: `TestRobot` has no registry, so the live call fails
 the way it does after a crash, and the tests assert the I2C and GPIO calls that
 turn the outputs off.
+
+`actuator_refusal_test.exs` runs `PanTiltRobot` for real, with Mimic in global
+mode and `PCA9685.Device` failing writes, to check what a `BB.Actuator` caller
+hears and that the actuator is still running afterwards.
 
 ## Dependencies
 

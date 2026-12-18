@@ -170,12 +170,23 @@ end
 ### Direct Delivery (for time-critical control)
 
 Casts to the actuator and publishes nothing, for control paths that can't afford
-the round trip. It **always returns `:ok`**, so a refusal reaches the log and
-`[:bb, :actuator, :rejected]` telemetry and nowhere else — don't write an error
-branch that can never run:
+the round trip. It **always returns `:ok`** — don't write an error branch that
+can never run. To hear about a refusal without waiting, pass
+`reply_on_reject?: true`, and the actuator sends
+`{:bb, :command_rejected, actuator, command_id, error}` to the calling process
+when it refuses, including when the chip doesn't acknowledge the write:
 
 ```elixir
 BB.Actuator.set_position(MyRobot.Robot, :shoulder_servo, 0.5, delivery: :direct)
+
+ref = make_ref()
+
+:ok =
+  BB.Actuator.set_position(MyRobot.Robot, :shoulder_servo, 0.5,
+    delivery: :direct,
+    command_id: ref,
+    reply_on_reject?: true
+  )
 ```
 
 ## Components
@@ -224,6 +235,10 @@ end
 - Clamps commanded positions to joint limits
 - Publishes `BB.Message.Actuator.BeginMotion` after each command
 - Calculates expected arrival time based on joint velocity limit
+- `BB.Actuator.stop/3` turns the channel fully off, leaving the servo free to
+  backdrive. It is not the safety path: disarming the robot is
+- A position or stop whose write the chip doesn't acknowledge is refused with a
+  `BB.Error.Hardware.BusError`, and the actuator keeps running
 
 ### Sensor
 

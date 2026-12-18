@@ -273,8 +273,9 @@ import BB.Unit
 > `BB.Robot.Units.to_radians/1`.
 
 For a control path that can't afford the round trip, `delivery: :direct` casts
-to the actuator and publishes nothing. It always returns `:ok`, so a refusal
-reaches only the log and telemetry:
+to the actuator and publishes nothing. It always returns `:ok`; pass
+`reply_on_reject?: true` to be sent `{:bb, :command_rejected, ...}` if the
+actuator refuses it:
 
 ```elixir
 BB.Actuator.set_position(MyRobot.Robot, :pan_servo, -0.785, delivery: :direct)
