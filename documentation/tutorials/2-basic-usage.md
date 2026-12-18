@@ -279,6 +279,15 @@ actuator refuses it:
 
 ```elixir
 BB.Actuator.set_position(MyRobot.Robot, :pan_servo, -0.785, delivery: :direct)
+
+ref = make_ref()
+
+:ok =
+  BB.Actuator.set_position(MyRobot.Robot, :pan_servo, -0.785,
+    delivery: :direct,
+    command_id: ref,
+    reply_on_reject?: true
+  )
 ```
 
 You command joints in **joint-space**. BB applies the joint's transmission and
