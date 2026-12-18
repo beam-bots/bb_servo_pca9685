@@ -353,15 +353,21 @@ defmodule BB.Servo.PCA9685.ActuatorTest do
       assert_received :channel_off
     end
 
-    test "stops the actuator when the channel can't be turned off", %{state: state} do
+    test "replies with the controller's error when the channel can't be turned off",
+         %{state: state} do
       error = %BusError{bus: "i2c-1", address: 0x40, operation: :write, reason: :i2c_nak}
 
       expect(BB.Process, :call, fn TestRobot, @controller_name, {:channel_off, 0} ->
         {:error, error}
       end)
 
-      assert {:stop, ^error, _state} =
-               Actuator.handle_command(%Message{payload: %Command.Stop{}}, state)
+      {result, log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          Actuator.handle_command(%Message{payload: %Command.Stop{}}, state)
+        end)
+
+      assert {:reply, {:error, ^error}, ^state} = result
+      assert log =~ "i2c_nak"
     end
   end
 

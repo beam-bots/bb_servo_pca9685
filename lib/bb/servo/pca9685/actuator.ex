@@ -22,9 +22,14 @@ defmodule BB.Servo.PCA9685.Actuator do
      `BB.Actuator.publish_begin_motion/3` (which handles the
      motor → joint-space conversion)
 
-  If the chip doesn't acknowledge the write, the command is answered with a
-  `BB.Error.Hardware.BusError` and logged, and nothing is published. Only a
-  `delivery: :pubsub` caller sees that answer.
+  A `BB.Message.Actuator.Command.Stop` turns the channel fully off, leaving the
+  servo unpowered and free to backdrive.
+
+  If the chip doesn't acknowledge either write, the command is refused with a
+  `BB.Error.Hardware.BusError` and logged, nothing is published, and the
+  actuator carries on. A `delivery: :pubsub` caller gets the error back, and a
+  `delivery: :direct` caller that set `reply_on_reject?: true` is sent
+  `{:bb, :command_rejected, ...}`; under `:broadcast` it reaches only the log.
 
   ## Example DSL Usage
 
@@ -239,7 +244,7 @@ defmodule BB.Servo.PCA9685.Actuator do
   def handle_command(%Message{payload: %Command.Stop{}}, state) do
     case BBProcess.call(state.bb.robot, state.controller, {:channel_off, state.channel}) do
       :ok -> {:noreply, state}
-      {:error, reason} -> {:stop, reason, state}
+      {:error, error} -> refuse_failed_write(error, "turn its channel off", state)
     end
   end
 
@@ -279,13 +284,19 @@ defmodule BB.Servo.PCA9685.Actuator do
         {:noreply, %{state | current_pulse: new_pulse, current_motor_angle: clamped_motor_angle}}
 
       {:error, error} ->
-        Logger.warning(
-          "PCA9685 actuator #{inspect(state.name)} could not set its pulse width: " <>
-            Exception.message(error)
-        )
-
-        {:reply, {:error, error}, state}
+        refuse_failed_write(error, "set its pulse width", state)
     end
+  end
+
+  # Replying with the error, rather than stopping, is what lets the caller hear
+  # about it: `BB.Actuator.Server` passes a `{:stop, ...}` on to nobody.
+  defp refuse_failed_write(error, action, state) do
+    Logger.warning(
+      "PCA9685 actuator #{inspect(state.name)} could not #{action}: " <>
+        Exception.message(error)
+    )
+
+    {:reply, {:error, error}, state}
   end
 
   defp maybe_add_opt(opts, _key, nil), do: opts
